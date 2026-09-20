@@ -135,3 +135,7 @@ A：用浏览器打开 `导出/00-索引.html`，进入任意月份文件，全�
 ## 更新记录
 
 - 2026-09-20：工具化重构。原一次性脚本 `convert_notes.py`（项目根目录）逻辑已整合进 `yuque_notes.py`，新增 `stats`、`fetch-js` 子命令与 `fetch_notes.py` 抓取模块；文件名统一为「小记｜yyyy年MM月」。
+
+## License
+
+本项目基于 [MIT License](LICENSE) 开源。可自由使用、修改、商用（含闭源），需保留版权声明。
