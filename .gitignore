@@ -1,0 +1,14 @@
+# 个人数据（不进入仓库，含小记内容）
+data/
+导出/
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
