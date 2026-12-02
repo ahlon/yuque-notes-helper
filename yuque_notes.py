@@ -291,8 +291,43 @@ def build_month_page(year, month, notes, exported_at):
     return page
 
 
-def build_index(months, exported_at):
-    """生成索引页面"""
+def normalize_month(text):
+    """将 YYYY-MM / YYYY-MM-DD 归一化为 YYYY-MM；空值返回 None"""
+    if not text:
+        return None
+    s = str(text).strip()
+    m = re.fullmatch(r"(\d{4})[-/.](\d{1,2})(?:[-/.](\d{1,2}))?", s)
+    if not m:
+        raise ValueError("时间格式不正确：%s（支持 YYYY-MM 或 YYYY-MM-DD）" % text)
+    year = int(m.group(1))
+    month = int(m.group(2))
+    day = m.group(3)
+    if not 1 <= month <= 12:
+        raise ValueError("月份超出范围：%s" % text)
+    if day is not None and not 1 <= int(day) <= 31:
+        raise ValueError("日期超出范围：%s" % text)
+    return "%04d-%02d" % (year, month)
+
+
+def month_label(month_key):
+    """YYYY-MM → YYYY年MM月"""
+    y, m = month_key.split("-")
+    return "%s年%s月" % (y, m)
+
+
+def describe_period(start, end):
+    """时间段的中文描述"""
+    if start and end:
+        return "%s 至 %s" % (month_label(start), month_label(end))
+    if start:
+        return "%s 起" % month_label(start)
+    if end:
+        return "截至 %s" % month_label(end)
+    return ""
+
+
+def build_index(months, exported_at, period=None):
+    """生成索引页面；period=(start, end) 时标注范围并生成范围索引"""
     index_rows = []
     for mk, cnt, name in months:
         y, m = mk.split("-")
@@ -303,11 +338,22 @@ def build_index(months, exported_at):
     total = sum(c for _, c, _ in months)
     first = months[0][0] if months else "-"
     last = months[-1][0] if months else "-"
+    period_desc = describe_period(*period) if period else ""
+
+    if period_desc:
+        title = "语雀小记 · 索引（%s）" % period_desc
+        subtitle = "共 %d 条小记，覆盖 %d 个文件 · 筛选范围 %s · 导出于 %s" % (
+            total, len(months), period_desc, exported_at)
+    else:
+        title = "语雀小记 · 全部索引"
+        subtitle = "共 %d 条小记（%s 至 %s），按月份归档 %d 个文件 · 导出于 %s" % (
+            total, first, last, len(months), exported_at)
+
     index_html = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
-<title>语雀小记 · 全部索引</title>
+<title>%s</title>
 <style>
   body { font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
          max-width: 720px; margin: 0 auto; padding: 40px 24px; color: #2b2b2b; line-height: 1.7; }
@@ -320,22 +366,47 @@ def build_index(months, exported_at):
 </style>
 </head>
 <body>
-<h1>语雀小记 · 全部索引</h1>
-<p>共 %d 条小记（%s 至 %s），按月份归档 %d 个文件 · 导出于 %s</p>
+<h1>%s</h1>
+<p>%s</p>
 <table>
 <tr><th>月份</th><th>条数</th></tr>
 %s
 </table>
 </body>
 </html>
-""" % (total, first, last, len(months), exported_at, "\n".join(index_rows))
+""" % (title, title, subtitle, "\n".join(index_rows))
     return index_html
 
 
+def build_index_filename(start, end):
+    """按范围生成索引文件名；全量时用默认名"""
+    if start and end:
+        scope = month_label(start) if start == end else "%s-%s" % (month_label(start), month_label(end))
+    elif start:
+        scope = "%s起" % month_label(start)
+    elif end:
+        scope = "截至%s" % month_label(end)
+    else:
+        return "00-索引.html"
+    return "00-索引｜%s.html" % scope
+
+
+
 def cmd_export(args):
-    """export 子命令：从 sqlite 生成按月 HTML + 索引"""
+    """export 子命令：从 sqlite 生成按月 HTML + 索引（可限定时间段）"""
     db_path = Path(args.db)
     out_dir = Path(args.out)
+
+    # 解析时间段参数
+    try:
+        start = normalize_month(getattr(args, "start", None))
+        end = normalize_month(getattr(args, "end", None))
+    except ValueError as e:
+        print("错误：%s" % e)
+        return 1
+    if start and end and start > end:
+        print("错误：起始月份不能晚于结束月份（%s > %s）" % (month_label(start), month_label(end)))
+        return 1
 
     if not db_path.exists():
         print("错误：数据库不存在：%s" % db_path)
@@ -384,7 +455,18 @@ def cmd_export(args):
     exported_at = now_cst().strftime("%Y-%m-%d %H:%M")
     summary = []
 
-    for month_key in sorted(months.keys()):
+    # 按时间段过滤月份（YYYY-MM 字符串可直接比较）
+    target_months = [
+        mk for mk in sorted(months.keys())
+        if (not start or mk >= start) and (not end or mk <= end)
+    ]
+
+    if not target_months:
+        scope = describe_period(start, end)
+        print("提示：时间段 %s 内没有小记。" % scope if scope else "提示：没有可导出的小记。")
+        return 1
+
+    for month_key in target_months:
         notes = months[month_key]
         notes.sort(key=lambda n: n["created_at"])
         year, month = month_key.split("-")
@@ -394,15 +476,20 @@ def cmd_export(args):
         file_path.write_text(page, encoding="utf-8")
         summary.append((month_key, len(notes), file_name))
 
-    # 生成索引
-    index_html = build_index(summary, exported_at)
-    (out_dir / "00-索引.html").write_text(index_html, encoding="utf-8")
+    # 生成索引（限定范围时使用独立文件名，避免覆盖全量索引）
+    period = (start, end) if (start or end) else None
+    index_name = build_index_filename(start, end)
+    index_path = out_dir / index_name
+    index_path.write_text(build_index(summary, exported_at, period), encoding="utf-8")
 
     # 输出汇总
-    print("共生成 %d 个月份 HTML 文件：" % len(summary))
+    total = sum(c for _, c, _ in summary)
+    if period:
+        print("导出范围: %s" % describe_period(start, end))
+    print("共生成 %d 个月份 HTML 文件（%d 条小记）：" % (len(summary), total))
     for mk, cnt, name in summary:
         print("  %s: %d 条 → %s" % (mk, cnt, (out_dir / name).name))
-    print("索引文件: %s" % (out_dir / "00-索引.html"))
+    print("索引文件: %s" % index_path)
     print("导出目录: %s" % out_dir)
     return 0
 
@@ -487,6 +574,10 @@ def build_parser():
     p_export = sub.add_parser("export", help="从 sqlite 生成按月 HTML + 索引（默认路径自动创建）")
     p_export.add_argument("--db", default=str(DEFAULT_DB), help="sqlite 数据库路径（默认 %s）" % DEFAULT_DB)
     p_export.add_argument("--out", default=str(DEFAULT_OUT), help="HTML 输出目录（默认 %s）" % DEFAULT_OUT)
+    p_export.add_argument("--from", "--start", dest="start", metavar="YYYY-MM",
+                          help="起始月份（含），支持 YYYY-MM 或 YYYY-MM-DD")
+    p_export.add_argument("--to", "--end", dest="end", metavar="YYYY-MM",
+                          help="结束月份（含），支持 YYYY-MM 或 YYYY-MM-DD")
     p_export.set_defaults(func=cmd_export)
 
     # stats
