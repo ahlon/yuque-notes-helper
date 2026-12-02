@@ -31,7 +31,7 @@ yuque-notes-helper/
 
 抓取依赖语雀网页登录态，**必须在豆包浏览器会话中完成**，不能纯命令行执行。两种方式：
 
-**方式 A（推荐）：让豆包助手执行**
+### 1.1 方式 A（推荐）：让豆包助手执行
 
 在豆包工作模式中这样说：
 
@@ -52,7 +52,46 @@ fetch_notes.fetch_all(bu)   # 自动分页抓取全部小记并写入 sqlite
 
 > 抓取特点：limit=20（语雀上限）、每页间隔 ≥1.2 秒防限流、边抓边写库（可中断续跑）、失败自动重试 2 次。
 
-**方式 B：手动在浏览器控制台执行 JS**
+### 1.2 只抓取指定时间段
+
+抓取支持 `start` / `end` 参数（命令行对应 `--from` / `--to`，别名 `--start` / `--end`），按**创建时间**（北京时间）筛选，边界月份包含在内：
+
+```python
+# 2026 年 1-6 月
+fetch_notes.fetch_all(bu, start="2026-01", end="2026-06")
+
+# 只要 2025 年 3 月
+fetch_notes.fetch_all(bu, start="2025-03", end="2025-03")
+
+# 2026 年 8 月至今
+fetch_notes.fetch_all(bu, start="2026-08")
+
+# 截至 2024 年底
+fetch_notes.fetch_all(bu, end="2024-12")
+
+# 语义化写法（等价）
+fetch_notes.fetch_range(bu, "2026-01", "2026-06")
+```
+
+也可以先让命令行打印出可直接执行的调用片段：
+
+```bash
+python3 yuque_notes.py fetch --from 2026-01 --to 2026-06
+```
+
+抓取策略（自动选择，无需手工配置）：
+1. 先抽样两页（最多 40 条）探测服务端是否真的支持 `order=created_at`（按创建时间降序）。
+2. **支持**：按创建时间排序，翻到"整页都早于起始月"时提前停止，只处理区间附近的数据。
+3. **不支持或探测失败**：回退默认排序（按更新时间），全量扫描一遍，在本地按创建时间过滤后入库。
+4. 两条路径的入库结果一致，只写入区间内的小记；已有其他月份数据不受影响。
+
+控制参数：
+- `fast=None`（默认）自动探测；`fast=True` 直接尝试；`fast=False` 强制全量扫描
+- 返回值包含 `matched`（命中）、`scanned`（实际扫描）、`mode`（`all` / `created_at_sorted` / `full_scan_filtered`）、`stopped_early`
+
+> 提示：由于默认排序是「更新时间」，若你的小记经常回改旧内容，建议用 `fast=False` 全量扫描，确保不漏。
+
+### 1.3 方式 B：手动在浏览器控制台执行 JS
 
 1. 打开 https://www.yuque.com/dashboard/notes 并登录
 2. 打开开发者工具（F12）→ Console
@@ -132,9 +171,11 @@ python3 yuque_notes.py stats
 | `python3 yuque_notes.py export --from 2026-01 --to 2026-06` | 只导出指定时间段（含两端） |
 | `python3 yuque_notes.py export --from 2026-08` | 从某月至今 |
 | `python3 yuque_notes.py export --to 2021-12` | 到某月为止 |
+| `python3 yuque_notes.py fetch --from 2026-01 --to 2026-06` | 打印抓取指定时间段的调用片段 |
 | `python3 yuque_notes.py export --db 其他.db --out 其他目录` | 指定数据库 / 输出目录 |
 | `python3 yuque_notes.py stats` | 查看数据库统计 |
 | `python3 yuque_notes.py fetch-js --offset 0 --limit 20` | 输出单页抓取 JS 模板 |
+| `python3 yuque_notes.py fetch-js --order created_at` | 输出按创建时间排序的 JS 模板 |
 | `python3 yuque_notes.py --help` | 查看帮助 |
 
 ## 数据库说明
@@ -175,6 +216,7 @@ A：用浏览器打开 `导出/00-索引.html`，进入任意月份文件，全�
 
 ## 更新记录
 
+- 2026-12-02：抓取新增 `start` / `end` 时间段参数（CLI：`fetch --from/--to`），支持只抓取指定月份区间；自动探测服务端排序能力，支持时提前停止，不支持时全量扫描后本地过滤。
 - 2026-12-02：`export` 新增 `--from` / `--to`（别名 `--start` / `--end`）时间段参数，支持只导出指定月份区间；范围索引使用独立文件名，不覆盖全量索引。
 - 2026-09-20：工具化重构。原一次性脚本 `convert_notes.py`（项目根目录）逻辑已整合进 `yuque_notes.py`，新增 `stats`、`fetch-js` 子命令与 `fetch_notes.py` 抓取模块；文件名统一为「小记｜yyyy年MM月」。
 

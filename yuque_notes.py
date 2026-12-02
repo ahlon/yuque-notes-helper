@@ -534,7 +534,7 @@ FETCH_JS_TEMPLATE = r"""
 (async () => {
   const offset = %(offset)d;
   const limit = %(limit)d;
-  const url = 'https://www.yuque.com/api/modules/note/notes/NoteController/index?offset=' + offset + '&q=&filter_type=all&status=0&merge_dynamic_data=0&order=content_updated_at&with_pinned_notes=true&limit=' + limit;
+  const url = 'https://www.yuque.com/api/modules/note/notes/NoteController/index?offset=' + offset + '&q=&filter_type=all&status=0&merge_dynamic_data=0&order=%(order)s&with_pinned_notes=true&limit=' + limit;
   const r = await fetch(url, {credentials: 'include'});
   if (!r.ok) return JSON.stringify({error: 'http_' + r.status});
   const j = await r.json();
@@ -554,10 +554,55 @@ FETCH_JS_TEMPLATE = r"""
 
 def cmd_fetch_js(args):
     """fetch-js 子命令：输出浏览器端抓取 JS 模板"""
-    js = FETCH_JS_TEMPLATE % {"offset": args.offset, "limit": args.limit}
+    js = FETCH_JS_TEMPLATE % {
+        "offset": args.offset,
+        "limit": args.limit,
+        "order": args.order,
+    }
     print(js)
     print("# 使用说明：在已登录语雀的浏览器会话中执行该 JS（fetch 带 credentials），")
     print("# 将返回 JSON 写入 sqlite 的 notes 表。完整自动化抓取见 fetch_notes.py 与 README。")
+    return 0
+
+
+def cmd_fetch(args):
+    """fetch 子命令：打印指定时间段的抓取调用方式（实际抓取需浏览器登录态）"""
+    try:
+        start = normalize_month(args.start)
+        end = normalize_month(args.end)
+    except ValueError as e:
+        print("错误：%s" % e)
+        return 1
+    if start and end and start > end:
+        print("错误：起始月份不能晚于结束月份（%s > %s）"
+              % (month_label(start), month_label(end)))
+        return 1
+
+    scope = describe_period(start, end) or "全部小记"
+    print("抓取范围: %s（按创建时间，含边界月份）" % scope)
+    print("数据库: %s" % args.db)
+    print()
+    print("抓取需要浏览器登录态，请在豆包工作模式中让助手执行以下代码：")
+    print()
+    print("import sys")
+    print("sys.path.insert(0, %r)" % str(TOOL_DIR))
+    print("import fetch_notes")
+    print()
+    print("# 先打开并确认已登录语雀小记页")
+    print('# 内置浏览器：tab = await gcu.createBrowserTab("bib", "https://www.yuque.com/dashboard/notes")')
+    print("# 旧版 browser_use：bu.navigate(...); bu.wait_for_load()")
+    print()
+    if start or end:
+        print("fetch_notes.fetch_all(bu, start=%r, end=%r)" % (start, end))
+    else:
+        print("fetch_notes.fetch_all(bu)")
+    print()
+    print("# 抓取完成后生成 HTML：")
+    if start or end:
+        print("python3 yuque_notes.py export --from %s --to %s"
+              % (start or "1900-01", end or "2999-12"))
+    else:
+        print("python3 yuque_notes.py export")
     return 0
 
 
@@ -566,7 +611,7 @@ def cmd_fetch_js(args):
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="yuque_notes",
-        description="语雀小记导出工具：从 sqlite 生成按月 HTML 文件 + 索引。",
+        description="语雀小记导出工具：抓取小记到 sqlite，并按月生成 HTML 文件。",
     )
     sub = parser.add_subparsers(dest="command")
 
@@ -580,16 +625,28 @@ def build_parser():
                           help="结束月份（含），支持 YYYY-MM 或 YYYY-MM-DD")
     p_export.set_defaults(func=cmd_export)
 
+    # fetch
+    p_fetch = sub.add_parser("fetch", help="打印指定时间段的抓取调用方式（需浏览器登录态）")
+    p_fetch.add_argument("--db", default=str(DEFAULT_DB), help="sqlite 数据库路径（默认 %s）" % DEFAULT_DB)
+    p_fetch.add_argument("--from", "--start", dest="start", metavar="YYYY-MM",
+                         help="起始月份（含），支持 YYYY-MM 或 YYYY-MM-DD")
+    p_fetch.add_argument("--to", "--end", dest="end", metavar="YYYY-MM",
+                         help="结束月份（含），支持 YYYY-MM 或 YYYY-MM-DD")
+    p_fetch.set_defaults(func=cmd_fetch)
+
     # stats
     p_stats = sub.add_parser("stats", help="查看数据库统计信息")
     p_stats.add_argument("--db", default=str(DEFAULT_DB), help="sqlite 数据库路径（默认 %s）" % DEFAULT_DB)
     p_stats.set_defaults(func=cmd_stats)
 
     # fetch-js
-    p_fetch = sub.add_parser("fetch-js", help="输出浏览器端抓取 JS 模板（供浏览器会话执行）")
-    p_fetch.add_argument("--offset", type=int, default=0, help="起始 offset（默认 0）")
-    p_fetch.add_argument("--limit", type=int, default=20, help="每页条数（默认 20，语雀上限 20）")
-    p_fetch.set_defaults(func=cmd_fetch_js)
+    p_fetch_js = sub.add_parser("fetch-js", help="输出浏览器端抓取 JS 模板（供浏览器会话执行）")
+    p_fetch_js.add_argument("--offset", type=int, default=0, help="起始 offset（默认 0）")
+    p_fetch_js.add_argument("--limit", type=int, default=20, help="每页条数（默认 20，语雀上限 20）")
+    p_fetch_js.add_argument("--order", default="content_updated_at",
+                            choices=["content_updated_at", "created_at"],
+                            help="排序字段（默认 content_updated_at）")
+    p_fetch_js.set_defaults(func=cmd_fetch_js)
 
     return parser
 
