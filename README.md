@@ -1,225 +1,218 @@
 # 语雀小记导出工具
 
-将语雀「小记」数据抓取到本地 sqlite，并按月份生成独立 HTML 文件，供回顾、总结、分析，或上传到网络知识库使用。
+把语雀「小记」抓取到本地 sqlite，再按月份生成独立 HTML 文件，方便回顾、总结、分析，或上传到知识库。
+
+- 抓取：在已登录语雀的浏览器会话中分页请求网页 API，边抓边入库（幂等，可中断续跑）
+- 存储：单文件 sqlite，字段与语雀原始结构对应，可直接用 SQL / pandas / AI 处理
+- 导出：每月一个 HTML，`小记｜yyyy年MM月.html`，格式已从语雀 lake 清洗为标准 HTML
 
 ## 目录结构
 
 ```
 yuque-notes-helper/
-├── yuque_notes.py      # 主程序：导出 HTML / 统计 / 输出抓取 JS
-├── fetch_notes.py      # 抓取模块：浏览器会话中循环抓取小记 → sqlite
-├── data/               # 本地 sqlite 数据库（自动创建，已被 .gitignore 排除）
-│   └── yuque_notes.db
-├── 导出/               # 按月 HTML 文件输出目录（自动创建，已被 .gitignore 排除）
+├── yuque_notes.py      # 命令行入口：export / stats / fetch / fetch-js
+├── fetch_notes.py      # 抓取逻辑：浏览器会话中分页抓取 → sqlite
+├── yuque_common.py     # 共享基础：路径常量、接口参数、月份/时间工具、建表与写库
+├── data/               # 本地数据（.gitignore 已排除）
+│   ├── yuque_notes.db
+│   └── fetched_*.json  # 抓取时的原始响应快照（可选备份）
+├── 导出/               # 按月 HTML（.gitignore 已排除）
 │   ├── 00-索引.html
-│   ├── 小记｜2020年12月.html
-│   └── ...
-└── README.md           # 本文档
+│   └── 小记｜yyyy年MM月.html
+├── LICENSE
+└── README.md
 ```
 
-> 隐私说明：`data/`（数据库）与 `导出/`（按月 HTML）包含个人小记内容，
-> 已被 `.gitignore` 排除，不会进入 Git 仓库 / 上传 GitHub；仅代码与文档入库。
+三个 Python 文件的分工是单向依赖，没有重复实现：
 
-## 快速开始
+```
+yuque_notes.py ──┐
+                 ├──> yuque_common.py   （无第三方依赖，纯标准库）
+fetch_notes.py ──┘
+```
 
-### 环境要求
+`yuque_common.py` 提供两端共用的东西：`DEFAULT_DB` / `DEFAULT_OUT` / `CST` / API 与限流参数、
+`normalize_month` / `month_label` / `describe_period` / `month_range_utc` / `parse_ts`、
+`build_page_js`（浏览器端单页抓取脚本）、`init_db` / `save_notes`（建表与幂等写入）。
 
-- macOS + Python 3.8+（`python3` 可用，无需额外安装依赖，全部标准库）
-- 浏览器登录态：抓取小记需要在已登录语雀的浏览器会话中执行
+> 隐私说明：`data/` 与 `导出/` 含个人小记内容，已被 `.gitignore` 排除，不进仓库、不上 GitHub。
 
-### 1. 抓取数据（更新本地数据库）
+## 环境要求
 
-抓取依赖语雀网页登录态，**必须在豆包浏览器会话中完成**，不能纯命令行执行。两种方式：
+- Python 3.8+，无第三方依赖（全部标准库）
+- 抓取需要语雀网页登录态；导出与统计纯本地，不需要联网
 
-### 1.1 方式 A（推荐）：让豆包助手执行
+## 一、抓取数据
 
-在豆包工作模式中这样说：
+抓取必须在一个**已登录语雀**的浏览器会话里执行，不能纯命令行完成。`fetch_notes.fetch_all()`
+的第一个参数是一个「会话对象」，只要它提供 `js(code)` 方法（在已登录的小记页面上下文执行 JS 并返回字符串）即可。
 
-> 帮我更新语雀小记数据，用 `yuque-notes-helper/fetch_notes.py` 抓取到 `data/yuque_notes.db`
+推荐做法：直接让豆包助手帮你抓，例如
 
-助手会按以下流程执行（也可自行在浏览器会话中跑）：
+> 帮我更新语雀小记数据，用 yuque-notes-helper 抓 2026-01 到 2026-06
+
+助手会打开 https://www.yuque.com/dashboard/notes 确认登录态，然后调用：
 
 ```python
 import sys
 sys.path.insert(0, "<工具目录绝对路径>")
-import seed_browser_use as bu
 import fetch_notes
 
-bu.navigate("https://www.yuque.com/dashboard/notes")  # 确认登录态
-bu.wait_for_load()
-fetch_notes.fetch_all(bu)   # 自动分页抓取全部小记并写入 sqlite
+fetch_notes.fetch_all(bu)                                # 全量
+fetch_notes.fetch_all(bu, start="2026-01", end="2026-06") # 指定区间
 ```
 
-> 抓取特点：limit=20（语雀上限）、每页间隔 ≥1.2 秒防限流、边抓边写库（可中断续跑）、失败自动重试 2 次。
+### 1.1 只抓指定时间段
 
-### 1.2 只抓取指定时间段
-
-抓取支持 `start` / `end` 参数（命令行对应 `--from` / `--to`，别名 `--start` / `--end`），按**创建时间**（北京时间）筛选，边界月份包含在内：
+`start` / `end` 按**创建时间**（北京时间）筛选，**边界月份包含在内**，格式 `YYYY-MM` 或 `YYYY-MM-DD`：
 
 ```python
-# 2026 年 1-6 月
-fetch_notes.fetch_all(bu, start="2026-01", end="2026-06")
-
-# 只要 2025 年 3 月
-fetch_notes.fetch_all(bu, start="2025-03", end="2025-03")
-
-# 2026 年 8 月至今
-fetch_notes.fetch_all(bu, start="2026-08")
-
-# 截至 2024 年底
-fetch_notes.fetch_all(bu, end="2024-12")
-
-# 语义化写法（等价）
-fetch_notes.fetch_range(bu, "2026-01", "2026-06")
+fetch_notes.fetch_all(bu, start="2026-01", end="2026-06")  # 2026 年上半年
+fetch_notes.fetch_all(bu, start="2025-03", end="2025-03")  # 只要 2025 年 3 月
+fetch_notes.fetch_all(bu, start="2026-08")                 # 从 2026 年 8 月至今
+fetch_notes.fetch_all(bu, end="2024-12")                   # 截至 2024 年底
+fetch_notes.fetch_range(bu, "2026-01", "2026-06")          # 语义化等价写法
 ```
 
-也可以先让命令行打印出可直接执行的调用片段：
+抓取策略（自动选择，无需配置）：
 
-```bash
-python3 yuque_notes.py fetch --from 2026-01 --to 2026-06
-```
-
-抓取策略（自动选择，无需手工配置）：
-1. 先抽样两页（最多 40 条）探测服务端是否真的支持 `order=created_at`（按创建时间降序）。
-2. **支持**：按创建时间排序，翻到"整页都早于起始月"时提前停止，只处理区间附近的数据。
-3. **不支持或探测失败**：回退默认排序（按更新时间），全量扫描一遍，在本地按创建时间过滤后入库。
-4. 两条路径的入库结果一致，只写入区间内的小记；已有其他月份数据不受影响。
+1. 先抽样两页（最多 40 条）探测服务端是否真按 `order=created_at` 降序返回。
+2. **支持**：按创建时间排序，翻到「整页都早于起始月」时提前停止，只处理区间附近的数据。
+3. **不支持 / 探测失败**：回退默认排序（按更新时间），全量扫描一遍，本地按创建时间过滤后入库。
+4. 两条路径入库结果一致，只写区间内的小记，其他月份数据不受影响。
 
 控制参数：
-- `fast=None`（默认）自动探测；`fast=True` 直接尝试；`fast=False` 强制全量扫描
-- 返回值包含 `matched`（命中）、`scanned`（实际扫描）、`mode`（`all` / `created_at_sorted` / `full_scan_filtered`）、`stopped_early`
 
-> 提示：由于默认排序是「更新时间」，若你的小记经常回改旧内容，建议用 `fast=False` 全量扫描，确保不漏。
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `fast` | `None` | `None` 自动探测；`True` 直接按创建时间抓；`False` 强制全量扫描 |
+| `interval` | `1.2` | 每页间隔秒数，**不要低于 1** |
+| `start_offset` | `0` | 起始 offset，可用于断点续跑 |
+| `max_pages` | `None` | 最多抓几页（每页 20 条） |
+| `db_path` | `data/yuque_notes.db` | 目标数据库 |
 
-### 1.3 方式 B：手动在浏览器控制台执行 JS
+返回值：`total`（入库条数）、`matched`（命中）、`scanned`（实际扫描）、`pages`、`db_path`、
+`start`、`end`、`mode`（`all` / `created_at_sorted` / `full_scan_filtered`）、`stopped_early`。
+
+> 小记常被回改，若你经常编辑旧内容，用 `fast=False` 全量扫描更稳妥。
+
+### 1.2 应急：手动在浏览器控制台跑
 
 1. 打开 https://www.yuque.com/dashboard/notes 并登录
-2. 打开开发者工具（F12）→ Console
-3. 运行主程序输出单页 JS，手动翻 offset 循环执行：
+2. F12 → Console
+3. 先取出单页脚本，改 `offset` 反复执行
 
 ```bash
 python3 yuque_notes.py fetch-js --offset 0 --limit 20
+python3 yuque_notes.py fetch-js --order created_at --limit 20   # 按创建时间排序
 ```
 
-把输出的 JS 粘贴到控制台执行，得到 JSON 后自行写入 sqlite（不推荐，仅应急）。
+拿到 JSON 后自行入库（不推荐，仅用于排查问题）。
 
-### 2. 生成按月 HTML 文件
+## 二、生成按月 HTML
 
 ```bash
-# 在工具目录下执行
 python3 yuque_notes.py export
 ```
 
-默认读取 `data/yuque_notes.db`，输出到 `导出/` 目录，自动生成：
-- `00-索引.html` — 全部月份导航页（建议从此页开始浏览）
-- `小记｜yyyy年MM月.html` — 每个月一个独立文件，按创建时间升序
+默认读 `data/yuque_notes.db`，写到 `导出/`：
 
-输出文件特性：
-- 每条小记前显示创建时间（北京时间），有编辑时附更新时间
-- 标签以 `#标签` 徽章展示
-- 内容保留标题、列表、表格、引用、图片、代码块、链接卡片等格式（lake 格式已转为标准 HTML，适合上传到语雀 / Notion 等网络编辑器）
-- 图片保留原始链接（cdn.nlark.com），外链可点击
+- `00-索引.html` — 全部月份导航（建议从这页开始看）
+- `小记｜yyyy年MM月.html` — 每月一个文件，按创建时间升序
+
+每条小记的内容特性：
+
+- 顶部显示创建时间（北京时间），有编辑过的追加「更新于」
+- 标签显示为 `#标签` 徽章
+- 小记之间用虚线分隔
+- 保留标题、列表、表格、引用、图片、代码块、链接卡片；图片用原始 CDN 链接
+- lake 专有属性已清洗，样式内联在 `<style>` 里，粘贴到语雀 / Notion / 公众号等编辑器不易丢样式
 
 ### 2.1 只导出指定时间段
 
-默认导出全部小记；用 `--from` / `--to`（别名 `--start` / `--end`）可只导出某段时间：
-
 ```bash
-# 2026 年 1 月至 6 月（含两端）
-python3 yuque_notes.py export --from 2026-01 --to 2026-06
-
-# 只要 2025 年 3 月
-python3 yuque_notes.py export --from 2025-03 --to 2025-03
-
-# 2026 年 8 月至今（只给起始）
-python3 yuque_notes.py export --from 2026-08
-
-# 截至 2021 年底（只给结束）
-python3 yuque_notes.py export --to 2021-12
-
-# 也支持精确日期写法，同样按整月归档
-python3 yuque_notes.py export --from 2026-01-15 --to 2026-03-31
+python3 yuque_notes.py export --from 2026-01 --to 2026-06   # 2026 上半年（含两端）
+python3 yuque_notes.py export --from 2025-03 --to 2025-03   # 只要 2025 年 3 月
+python3 yuque_notes.py export --from 2026-08                 # 从 2026 年 8 月至今
+python3 yuque_notes.py export --to 2021-12                   # 截至 2021 年底
+python3 yuque_notes.py export --from 2026-01-15 --to 2026-03-31  # 精确日期也可，仍按整月归档
 ```
 
-参数说明：
-- `--from` / `--start`：起始月份（**含**），`YYYY-MM` 或 `YYYY-MM-DD`
-- `--to` / `--end`：结束月份（**含**），`YYYY-MM` 或 `YYYY-MM-DD`
-- 时间段按**创建时间**（北京时间）归月，跨月内容归入创建月
+- `--from` / `--start`：起始月份（**含**）；`--to` / `--end`：结束月份（**含**）
+- 按**创建时间**（北京时间）归月，跨月内容归入创建月
+- 月份文件仍是同名 `小记｜yyyy年MM月.html`（内容为该月全部小记）
+- 索引页使用**独立文件名**，不覆盖全量索引：
+  - 范围 `00-索引｜2026年01月-2026年06月.html`
+  - 单月 `00-索引｜2025年03月.html`
+  - 起始 `00-索引｜2026年08月起.html`
+  - 结束 `00-索引｜截至2021年12月.html`
 
-与全量导出的区别：
-- 月份文件仍为同名 `小记｜yyyy年MM月.html`（内容就是该月全部小记）
-- 索引页使用**独立文件名**，不会覆盖全量索引 `00-索引.html`：
-  - 范围：`00-索引｜2026年01月-2026年06月.html`
-  - 单月：`00-索引｜2025年03月.html`
-  - 起始：`00-索引｜2026年08月起.html`
-  - 结束：`00-索引｜截至2021年12月.html`
-- 范围索引页标题会标注筛选范围，只列出范围内的月份
-
-### 3. 查看统计
+## 三、查看统计
 
 ```bash
 python3 yuque_notes.py stats
 ```
 
-输出：总条数、有内容条数、带标签条数、时间范围。
+输出：总条数、有内容条数、带标签条数、时间范围、数据库路径。
 
-## 常用命令速查
+## 命令速查
 
 | 命令 | 说明 |
 |---|---|
-| `python3 yuque_notes.py export` | 从数据库生成按月 HTML + 索引 |
-| `python3 yuque_notes.py export --from 2026-01 --to 2026-06` | 只导出指定时间段（含两端） |
-| `python3 yuque_notes.py export --from 2026-08` | 从某月至今 |
-| `python3 yuque_notes.py export --to 2021-12` | 到某月为止 |
-| `python3 yuque_notes.py fetch --from 2026-01 --to 2026-06` | 打印抓取指定时间段的调用片段 |
-| `python3 yuque_notes.py export --db 其他.db --out 其他目录` | 指定数据库 / 输出目录 |
+| `python3 yuque_notes.py export` | 生成全部月份 HTML + 索引 |
+| `python3 yuque_notes.py export --from 2026-01 --to 2026-06` | 只导出区间（含两端） |
+| `python3 yuque_notes.py export --db a.db --out 目录` | 指定数据库 / 输出目录 |
 | `python3 yuque_notes.py stats` | 查看数据库统计 |
-| `python3 yuque_notes.py fetch-js --offset 0 --limit 20` | 输出单页抓取 JS 模板 |
-| `python3 yuque_notes.py fetch-js --order created_at` | 输出按创建时间排序的 JS 模板 |
+| `python3 yuque_notes.py fetch --from 2026-01 --to 2026-06` | 打印该区间的抓取调用片段 |
+| `python3 yuque_notes.py fetch-js --offset 0 --limit 20` | 输出单页抓取 JS |
 | `python3 yuque_notes.py --help` | 查看帮助 |
 
-## 数据库说明
+`--from` / `--to` 同时接受 `--start` / `--end` 别名；格式支持 `YYYY-MM` 与 `YYYY-MM-DD`。
 
-sqlite 表 `notes` 结构：
+## 数据库结构
+
+表 `notes`：
 
 | 字段 | 类型 | 说明 |
 |---|---|---|
-| `id` | INTEGER PRIMARY KEY | 小记唯一 ID |
+| `id` | INTEGER PRIMARY KEY | 小记 ID |
 | `created_at` | TEXT | 创建时间（UTC ISO8601） |
 | `updated_at` | TEXT | 更新时间（UTC ISO8601） |
 | `published_at` | TEXT | 发布时间（UTC ISO8601） |
-| `tags` | TEXT | 标签 JSON 数组（`[{"id":...,"name":"..."}]`） |
+| `tags` | TEXT | 标签 JSON 数组 `[{"id":...,"name":"..."}]` |
 | `word_count` | INTEGER | 字数 |
-| `content` | TEXT | 内容（lake HTML 原文） |
+| `content` | TEXT | 内容（语雀 lake HTML 原文） |
 
-可直接用 SQL / 任何支持 sqlite 的工具（如 AI、Python pandas、SQLiteStudio）做进一步分析。
+时间字段存 UTC，导出时统一转北京时间归月，所以不会出现「月初的小记跑到上月」。
+可直接用 SQL、SQLiteStudio、pandas 或 AI 工具继续分析。
 
 ## 常见问题
 
-**Q：抓取时提示未登录 / 401？**
-A：确认浏览器已登录 https://www.yuque.com/dashboard/notes，重新导航到该页后再抓取。
+**抓取提示未登录 / 401？**
+确认浏览器已登录 https://www.yuque.com/dashboard/notes，并先导航到该页再抓取。
 
-**Q：抓取中途断网 / 中断了怎么办？**
-A：直接重跑 `fetch_all(bu)` 即可。写入使用 `INSERT OR REPLACE`（按 id 幂等），已抓过的记录会更新覆盖，不会重复，且会继续补齐剩余分页。
+**中途断网或中断了？**
+直接重跑同样的调用。写入是 `INSERT OR REPLACE`（按 id 幂等），已抓的会覆盖，不会重复，会继续补齐剩余分页。
 
-**Q：担心被语雀限流？**
-A：工具已内置每页 ≥1.2 秒间隔 + 失败重试。若仍遇 429，可增大 `fetch_notes.REQUEST_INTERVAL`（如 2.0）后重跑。
+**担心限流？**
+内置每页 ≥1.2 秒间隔 + 失败重试 2 次（间隔 3 秒）。若仍遇 429，把 `interval` 提到 2.0 再跑。
 
-**Q：重新导出会不会覆盖旧文件？**
-A：月份文件按同名覆盖，以最新数据库为准。索引页分两种：全量导出写 `00-索引.html`；带 `--from/--to` 时写独立的范围索引（如 `00-索引｜2026年01月-2026年06月.html`），**不会覆盖**全量索引。
+**重新导出会覆盖旧文件吗？**
+月份文件按同名覆盖，以最新数据库为准。全量导出写 `00-索引.html`；带 `--from/--to` 时写独立范围索引，**不会覆盖**全量索引。
 
-**Q：`--from` / `--to` 是否包含边界月份？**
-A：包含。`--from 2026-01 --to 2026-06` 会导出 1、2、3、4、5、6 共 6 个月。按创建时间（北京时间）归月。
+**某个月文件缺失？**
+该月没有创建过小记（按创建时间归月）。例如 2021-04 就没有记录。
 
-**Q：想上传到网络知识库？**
-A：用浏览器打开 `导出/00-索引.html`，进入任意月份文件，全选复制后粘贴到目标知识库（语雀文档 / Notion 等）。图片为外部链接，粘贴后一般会保留。
+**只想上传到知识库？**
+用浏览器打开 `导出/00-索引.html`，点进月份文件全选复制，粘贴到语雀文档 / Notion 即可。图片是外部链接，粘贴后通常保留。
 
 ## 更新记录
 
-- 2026-12-02：抓取新增 `start` / `end` 时间段参数（CLI：`fetch --from/--to`），支持只抓取指定月份区间；自动探测服务端排序能力，支持时提前停止，不支持时全量扫描后本地过滤。
-- 2026-12-02：`export` 新增 `--from` / `--to`（别名 `--start` / `--end`）时间段参数，支持只导出指定月份区间；范围索引使用独立文件名，不覆盖全量索引。
-- 2026-09-20：工具化重构。原一次性脚本 `convert_notes.py`（项目根目录）逻辑已整合进 `yuque_notes.py`，新增 `stats`、`fetch-js` 子命令与 `fetch_notes.py` 抓取模块；文件名统一为「小记｜yyyy年MM月」。
+- 2026-12-06：结构整理。抽出 `yuque_common.py` 作为唯一共享层，消除两个模块里重复的月份工具、时间解析、路径常量与浏览器 JS；导出产物经逐字节比对与重构前一致。
+- 2026-12-02：`fetch` 新增 `start` / `end`（CLI `--from/--to`），支持只抓指定月份区间，自动探测排序能力，支持时提前停止、不支持时全量扫描后本地过滤。
+- 2026-12-02：`export` 新增 `--from` / `--to`，支持只导出指定区间；范围索引用独立文件名，不覆盖全量索引。
+- 2026-09-20：工具化。早期一次性转换脚本的逻辑并入 `yuque_notes.py`，新增 `stats` / `fetch-js` 子命令与 `fetch_notes.py` 抓取模块；文件名统一为「小记｜yyyy年MM月」。
 
 ## License
 
-本项目基于 [MIT License](LICENSE) 开源。可自由使用、修改、商用（含闭源），需保留版权声明。
+[MIT](LICENSE) © 2026 ahlon

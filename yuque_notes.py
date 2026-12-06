@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-语雀小记导出工具（主程序）
-==========================
+语雀小记导出工具（主程序 / CLI）
+================================
 
-从本地 sqlite 数据库读取语雀小记数据，按月份生成独立 HTML 文件（含索引页），
+从本地 sqlite 数据库读取语雀小记，按月份生成独立 HTML 文件（含索引页），
 供回顾、总结、分析或上传到网络知识库使用。
 
 子命令：
-  export   从 sqlite 生成按月 HTML 文件 + 索引页（默认行为）
-  stats    查看本地数据库的统计信息（条数、时间范围、月度分布）
-  fetch-js 输出抓取小记用的浏览器端 JS 模板（供浏览器会话执行，见 README）
+  export   从 sqlite 生成按月 HTML 文件 + 索引页
+  stats    查看本地数据库统计（条数、时间范围、有内容 / 带标签数量）
+  fetch    打印指定时间段的抓取调用片段（实际抓取需浏览器登录态）
+  fetch-js 输出单页抓取的浏览器端 JS（应急手动执行用）
 
 用法示例：
   python3 yuque_notes.py export
-  python3 yuque_notes.py export --db data/yuque_notes.db --out 导出
+  python3 yuque_notes.py export --from 2026-01 --to 2026-06
   python3 yuque_notes.py stats
-  python3 yuque_notes.py fetch-js --offset 0 --limit 20
+  python3 yuque_notes.py fetch --from 2026-11 --to 2026-11
 
-说明：抓取小记数据需要浏览器登录态（语雀网页版），无法在纯命令行完成，
-     详见 README.md 中的「抓取数据」章节。
+抓取逻辑在 fetch_notes.py，共享基础在 yuque_common.py。
 """
 import argparse
 import html
@@ -27,16 +27,14 @@ import json
 import re
 import sqlite3
 import sys
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import unquote
 
-# ---------- 默认路径 ----------
-TOOL_DIR = Path(__file__).resolve().parent
-DEFAULT_DB = TOOL_DIR / "data" / "yuque_notes.db"
-DEFAULT_OUT = TOOL_DIR / "导出"
-
-CST = timezone(timedelta(hours=8))
+from yuque_common import (
+    CST, DEFAULT_DB, DEFAULT_LIMIT, DEFAULT_OUT, TOOL_DIR,
+    build_page_js, describe_period, month_label, normalize_month,
+    now_cst, parse_ts,
+)
 
 # ---------- lake HTML → 标准 HTML ----------
 
@@ -136,9 +134,9 @@ def card_to_html(card_tag):
 
 def clean_lake_attrs(match):
     """清理标签内的 lake 特有属性，保留基础属性"""
-    slash = match.group(1)    # 开闭标签的斜杠（空或 /）
+    slash = match.group(1)     # 开闭标签的斜杠（空或 /）
     tag_name = match.group(2)  # 标签名
-    inner = match.group(3)    # 属性部分
+    inner = match.group(3)     # 属性部分
     cleaned = re.sub(r'\s+(?:data-lake-id|id|fid|list|margin|class)="[^"]*"', '', inner)
     return '<%s%s%s>' % (slash, tag_name, cleaned)
 
@@ -183,24 +181,7 @@ def convert_lake_to_html(content):
     return text.strip()
 
 
-# ---------- 时间处理 ----------
-
-def parse_ts(ts):
-    """解析 ISO 时间 → 北京时间 datetime"""
-    if not ts:
-        return None
-    try:
-        dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
-        return dt.astimezone(CST)
-    except Exception:
-        return None
-
-
-def now_cst():
-    return datetime.now(CST)
-
-
-# ---------- 导出 ----------
+# ---------- 页面生成 ----------
 
 def extract_tag_names(tags_json):
     """从 tags JSON 中提取标签名列表"""
@@ -291,41 +272,6 @@ def build_month_page(year, month, notes, exported_at):
     return page
 
 
-def normalize_month(text):
-    """将 YYYY-MM / YYYY-MM-DD 归一化为 YYYY-MM；空值返回 None"""
-    if not text:
-        return None
-    s = str(text).strip()
-    m = re.fullmatch(r"(\d{4})[-/.](\d{1,2})(?:[-/.](\d{1,2}))?", s)
-    if not m:
-        raise ValueError("时间格式不正确：%s（支持 YYYY-MM 或 YYYY-MM-DD）" % text)
-    year = int(m.group(1))
-    month = int(m.group(2))
-    day = m.group(3)
-    if not 1 <= month <= 12:
-        raise ValueError("月份超出范围：%s" % text)
-    if day is not None and not 1 <= int(day) <= 31:
-        raise ValueError("日期超出范围：%s" % text)
-    return "%04d-%02d" % (year, month)
-
-
-def month_label(month_key):
-    """YYYY-MM → YYYY年MM月"""
-    y, m = month_key.split("-")
-    return "%s年%s月" % (y, m)
-
-
-def describe_period(start, end):
-    """时间段的中文描述"""
-    if start and end:
-        return "%s 至 %s" % (month_label(start), month_label(end))
-    if start:
-        return "%s 起" % month_label(start)
-    if end:
-        return "截至 %s" % month_label(end)
-    return ""
-
-
 def build_index(months, exported_at, period=None):
     """生成索引页面；period=(start, end) 时标注范围并生成范围索引"""
     index_rows = []
@@ -391,6 +337,7 @@ def build_index_filename(start, end):
     return "00-索引｜%s.html" % scope
 
 
+# ---------- 子命令：export ----------
 
 def cmd_export(args):
     """export 子命令：从 sqlite 生成按月 HTML + 索引（可限定时间段）"""
@@ -417,7 +364,6 @@ def cmd_export(args):
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
 
-    # 检查表是否存在
     tables = cur.execute(
         "SELECT name FROM sqlite_master WHERE type='table' AND name='notes'"
     ).fetchall()
@@ -482,7 +428,6 @@ def cmd_export(args):
     index_path = out_dir / index_name
     index_path.write_text(build_index(summary, exported_at, period), encoding="utf-8")
 
-    # 输出汇总
     total = sum(c for _, c, _ in summary)
     if period:
         print("导出范围: %s" % describe_period(start, end))
@@ -494,7 +439,7 @@ def cmd_export(args):
     return 0
 
 
-# ---------- 统计 ----------
+# ---------- 子命令：stats ----------
 
 def cmd_stats(args):
     """stats 子命令：查看数据库统计信息"""
@@ -528,45 +473,18 @@ def cmd_stats(args):
     return 0
 
 
-# ---------- 抓取 JS 模板 ----------
-
-FETCH_JS_TEMPLATE = r"""
-(async () => {
-  const offset = %(offset)d;
-  const limit = %(limit)d;
-  const url = 'https://www.yuque.com/api/modules/note/notes/NoteController/index?offset=' + offset + '&q=&filter_type=all&status=0&merge_dynamic_data=0&order=%(order)s&with_pinned_notes=true&limit=' + limit;
-  const r = await fetch(url, {credentials: 'include'});
-  if (!r.ok) return JSON.stringify({error: 'http_' + r.status});
-  const j = await r.json();
-  const notes = (j.notes || []).map(n => ({
-    id: n.id,
-    created_at: n.created_at,
-    updated_at: n.updated_at,
-    published_at: n.published_at,
-    tags: JSON.stringify(n.tags || []),
-    word_count: n.word_count,
-    content: n.content ? n.content.abstract : null
-  }));
-  return JSON.stringify({has_more: j.has_more === true, notes: notes});
-})()
-"""
-
+# ---------- 子命令：fetch / fetch-js ----------
 
 def cmd_fetch_js(args):
-    """fetch-js 子命令：输出浏览器端抓取 JS 模板"""
-    js = FETCH_JS_TEMPLATE % {
-        "offset": args.offset,
-        "limit": args.limit,
-        "order": args.order,
-    }
-    print(js)
-    print("# 使用说明：在已登录语雀的浏览器会话中执行该 JS（fetch 带 credentials），")
-    print("# 将返回 JSON 写入 sqlite 的 notes 表。完整自动化抓取见 fetch_notes.py 与 README。")
+    """fetch-js 子命令：输出浏览器端单页抓取 JS（应急手动执行）"""
+    print(build_page_js(args.offset, args.limit, order=args.order))
+    print("# 使用说明：在已登录语雀的浏览器控制台执行该 JS（fetch 带 credentials），")
+    print("# 返回 JSON 后写入 sqlite 的 notes 表。完整自动化抓取见 fetch_notes.py。")
     return 0
 
 
 def cmd_fetch(args):
-    """fetch 子命令：打印指定时间段的抓取调用方式（实际抓取需浏览器登录态）"""
+    """fetch 子命令：打印指定时间段的抓取调用片段（实际抓取需浏览器登录态）"""
     try:
         start = normalize_month(args.start)
         end = normalize_month(args.end)
@@ -580,22 +498,24 @@ def cmd_fetch(args):
 
     scope = describe_period(start, end) or "全部小记"
     print("抓取范围: %s（按创建时间，含边界月份）" % scope)
-    print("数据库: %s" % args.db)
+    print("目标数据库: %s" % args.db)
     print()
-    print("抓取需要浏览器登录态，请在豆包工作模式中让助手执行以下代码：")
+    print("抓取需要语雀网页登录态，请在豆包工作模式的浏览器会话中执行：")
     print()
     print("import sys")
     print("sys.path.insert(0, %r)" % str(TOOL_DIR))
     print("import fetch_notes")
     print()
-    print("# 先打开并确认已登录语雀小记页")
-    print('# 内置浏览器：tab = await gcu.createBrowserTab("bib", "https://www.yuque.com/dashboard/notes")')
-    print("# 旧版 browser_use：bu.navigate(...); bu.wait_for_load()")
-    print()
+    print("# 先打开 https://www.yuque.com/dashboard/notes 并确认已登录")
+    arg = ""
     if start or end:
-        print("fetch_notes.fetch_all(bu, start=%r, end=%r)" % (start, end))
-    else:
-        print("fetch_notes.fetch_all(bu)")
+        parts = []
+        if start:
+            parts.append("start=%r" % start)
+        if end:
+            parts.append("end=%r" % end)
+        arg = ", " + ", ".join(parts)
+    print("fetch_notes.fetch_all(bu%s)" % arg)
     print()
     print("# 抓取完成后生成 HTML：")
     if start or end:
@@ -615,7 +535,6 @@ def build_parser():
     )
     sub = parser.add_subparsers(dest="command")
 
-    # export
     p_export = sub.add_parser("export", help="从 sqlite 生成按月 HTML + 索引（默认路径自动创建）")
     p_export.add_argument("--db", default=str(DEFAULT_DB), help="sqlite 数据库路径（默认 %s）" % DEFAULT_DB)
     p_export.add_argument("--out", default=str(DEFAULT_OUT), help="HTML 输出目录（默认 %s）" % DEFAULT_OUT)
@@ -625,7 +544,6 @@ def build_parser():
                           help="结束月份（含），支持 YYYY-MM 或 YYYY-MM-DD")
     p_export.set_defaults(func=cmd_export)
 
-    # fetch
     p_fetch = sub.add_parser("fetch", help="打印指定时间段的抓取调用方式（需浏览器登录态）")
     p_fetch.add_argument("--db", default=str(DEFAULT_DB), help="sqlite 数据库路径（默认 %s）" % DEFAULT_DB)
     p_fetch.add_argument("--from", "--start", dest="start", metavar="YYYY-MM",
@@ -634,15 +552,14 @@ def build_parser():
                          help="结束月份（含），支持 YYYY-MM 或 YYYY-MM-DD")
     p_fetch.set_defaults(func=cmd_fetch)
 
-    # stats
     p_stats = sub.add_parser("stats", help="查看数据库统计信息")
     p_stats.add_argument("--db", default=str(DEFAULT_DB), help="sqlite 数据库路径（默认 %s）" % DEFAULT_DB)
     p_stats.set_defaults(func=cmd_stats)
 
-    # fetch-js
-    p_fetch_js = sub.add_parser("fetch-js", help="输出浏览器端抓取 JS 模板（供浏览器会话执行）")
+    p_fetch_js = sub.add_parser("fetch-js", help="输出浏览器端单页抓取 JS（应急手动执行）")
     p_fetch_js.add_argument("--offset", type=int, default=0, help="起始 offset（默认 0）")
-    p_fetch_js.add_argument("--limit", type=int, default=20, help="每页条数（默认 20，语雀上限 20）")
+    p_fetch_js.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
+                            help="每页条数（默认 20，语雀上限 20）")
     p_fetch_js.add_argument("--order", default="content_updated_at",
                             choices=["content_updated_at", "created_at"],
                             help="排序字段（默认 content_updated_at）")
