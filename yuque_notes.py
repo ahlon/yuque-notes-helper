@@ -482,12 +482,18 @@ def _render_note(n):
             '</li>' % (n["id"], time_html, "\n".join(main_parts)))
 
 
-def _month_target(month_key):
-    """YYYY-MM → (年, 月, 文件名)，用于翻月导航"""
+def _month_target(month_key, from_year=None):
+    """YYYY-MM → (年, 月, 链接)，用于翻月导航
+
+    月份文件按年份分目录存放；from_year 是当前页所在年份，
+    同年只写文件名，跨年则写 ../目标年/文件名。
+    """
     if not month_key:
         return None
     year, month = month_key.split("-")
-    return year, month, "小记｜%s年%s月.html" % (year, month)
+    name = "小记｜%s年%s月.html" % (year, month)
+    href = name if (from_year is None or str(from_year) == year) else "../%s/%s" % (year, name)
+    return year, month, href
 
 
 def _month_nav(target, is_next):
@@ -817,12 +823,14 @@ def html_to_markdown(content):
     return text.strip()
 
 
-def build_month_markdown(year, month, notes, exported_at):
+def build_month_markdown(year, month, notes, exported_at, index_name=None):
     """生成单个月份的 Markdown 文档"""
     blocks = [
         "# 小记｜%s年%s月" % (year, month),
         "> 共 %d 条 · 按创建时间排序 · 导出于 %s" % (len(notes), exported_at),
     ]
+    if index_name:
+        blocks.append("> 返回索引：%s" % index_name.replace(".html", ".md"))
     for n in notes:
         head = "**🕒 %s**" % n["created_at"].strftime("%Y-%m-%d %H:%M")
         if n["updated_at"] and n["updated_at"] != n["created_at"]:
@@ -950,16 +958,19 @@ def cmd_export(args):
         notes.sort(key=lambda n: n["created_at"])
         year, month = month_key.split("-")
         base_name = "小记｜%s年%s月" % (year, month)
+        year_dir = out_dir / year
+        year_dir.mkdir(parents=True, exist_ok=True)
         if want_html:
-            prev_month = _month_target(target_months[i - 1]) if i > 0 else None
-            next_month = _month_target(target_months[i + 1]) if i + 1 < len(target_months) else None
-            (out_dir / (base_name + ".html")).write_text(
-                build_month_page(year, month, notes, exported_at, index_name,
+            prev_month = _month_target(target_months[i - 1], year) if i > 0 else None
+            next_month = _month_target(target_months[i + 1], year) if i + 1 < len(target_months) else None
+            (year_dir / (base_name + ".html")).write_text(
+                build_month_page(year, month, notes, exported_at, "../" + index_name,
                                  prev_month, next_month), encoding="utf-8")
         if want_md:
-            (out_dir / (base_name + ".md")).write_text(
-                build_month_markdown(year, month, notes, exported_at), encoding="utf-8")
-        summary.append((month_key, len(notes), base_name + ".html"))
+            (year_dir / (base_name + ".md")).write_text(
+                build_month_markdown(year, month, notes, exported_at, "../" + index_name),
+                encoding="utf-8")
+        summary.append((month_key, len(notes), "%s/%s.html" % (year, base_name)))
 
     # 生成索引（限定范围时使用独立文件名，避免覆盖全量索引）
     index_path = out_dir / index_name
