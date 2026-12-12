@@ -124,6 +124,20 @@ python3 yuque_sync.py status                             # 看库里多少条、
 | `--login-wait` | 300 | 自动登录最长等待秒数 |
 
 退出码：`0` 成功、`2` 未登录或登录失效、`3` 接口异常（含 429 限流）、`1` 参数错误。
+
+**忘了参数怎么写？**
+
+直接不带参数跑，会把所有命令和每个命令的全部参数列出来：
+
+```
+python3 yuque_sync.py           # 完整说明（命令 + 全部参数 + 常用示例）
+python3 yuque_sync.py help      # 同上
+python3 yuque_sync.py help fetch   # 只看 fetch 的参数
+python3 yuque_sync.py fetch -h     # 等价的传统写法
+python3 yuque_sync.py -h           # 同上，看总览
+```
+
+帮助内容是从参数定义自动生成的，改代码不会出现文档和实际参数对不上的情况。
 命令可随时 Ctrl+C 中断，已入库数据不受影响，重跑同一条命令会接着抓。
 
 **防降级**：列表接口对长小记只返回截断摘要（带 `note-viewmore` 标记）。写入时如果库内已有完整正文，会保留旧正文、只更新时间和标签，不会让摘要把完整内容覆盖掉。
@@ -311,6 +325,8 @@ python3 yuque_notes.py stats
 | `python3 yuque_sync.py fetch --from 2026-09 --to 2026-10`   | 同步指定区间           |
 | `python3 yuque_sync.py export`                              | 同步后导出 HTML + Markdown |
 | `python3 yuque_sync.py status`                              | 看库内条数与登录态        |
+| `python3 yuque_sync.py`                                     | 不带参数：完整帮助        |
+| `python3 yuque_sync.py help fetch`                          | 看某个命令的全部参数       |
 | `python3 yuque_notes.py export`                             | 生成全部月份 HTML + 索引 |
 | `python3 yuque_notes.py export --from 2026-01 --to 2026-06` | 只导出区间（含两端）       |
 | `python3 yuque_notes.py export --db a.db --out 目录`          | 指定数据库 / 输出目录     |
@@ -382,6 +398,8 @@ python3 -m playwright install chromium
 用浏览器打开 `exports/00-索引.html`，点进月份文件全选复制，粘贴到语雀文档 / Notion 即可。图片是外部链接，粘贴后通常保留。
 
 ## 更新记录
+
+* **2026-12-12** 帮助体验对齐命令行习惯：不带任何参数直接打印完整说明（命令 + 每个命令的全部参数 + 常用示例 + 退出码），新增 `help [命令]` 子命令，`-h/--help` 同样输出这份总览；帮助文案由参数定义自动生成，中文字符按双宽对齐。
 
 * **2026-12-12** 登录失效自动补登录：`fetch` 检测到 http_401 时不再只打印"请重新执行 login"，而是自动弹出登录窗口（`do_login` 与 `login` 共用同一套逻辑），登录成功后重开浏览器复探并继续原同步；新增 `--no-auto-login`、`--login-wait`（默认 300 秒）。
 

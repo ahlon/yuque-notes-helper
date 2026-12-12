@@ -295,56 +295,148 @@ def cmd_status(args):
 
 # ---------- 参数 ----------
 
+SUB_HELP = {}
+
+
+def _disp_width(text):
+    """中文字符按 2 个字符宽度计算，保证帮助里的对齐不错位"""
+    width = 0
+    for ch in text:
+        width += 2 if ord(ch) > 0x2E80 else 1
+    return width
+
+
+def _flag_signature(action):
+    """把一个 argparse action 渲染成 `--from/--start YYYY-MM` 这样的签名"""
+    if not action.option_strings:
+        return (action.metavar or action.dest).upper()
+    text = "/".join(action.option_strings)
+    if action.nargs != 0:
+        text += " " + (action.metavar or action.dest.upper())
+    return text
+
+
+def render_overview(parser):
+    """不带参数时展示的完整说明：命令 + 每个命令的全部参数"""
+    lines = []
+    lines.append("语雀小记工具 · yuque-notes-helper")
+    lines.append("")
+    lines.append("用法：")
+    lines.append("  python3 yuque_sync.py <命令> [参数]")
+    lines.append("  python3 yuque_sync.py help <命令>      # 看某个命令的全部参数")
+    lines.append("")
+    lines.append("命令：")
+    for name, sp in SUB_HELP.items():
+        desc = sp.description or ""
+        lines.append("  %-7s %s" % (name, desc))
+        flags = [a for a in sp._actions
+                 if a.dest not in ("help",) and a.option_strings]
+        if not flags:
+            continue
+        width = max(_disp_width(_flag_signature(a)) for a in flags)
+        for a in flags:
+            sig = _flag_signature(a)
+            pad = " " * (width - _disp_width(sig))
+            lines.append("          %s%s  %s" % (sig, pad, (a.help or "").strip()))
+        lines.append("")
+    lines.append("")
+    lines.append("常用：")
+    lines.append("  python3 yuque_sync.py login                 # 首次登录，或登录失效时重登")
+    lines.append("  python3 yuque_sync.py fetch                 # 日常增量同步（十几秒）")
+    lines.append("  python3 yuque_sync.py fetch --full          # 全量兜底（翻完所有页）")
+    lines.append("  python3 yuque_sync.py fetch --from 2026-11  # 只抓某段时间")
+    lines.append("  python3 yuque_sync.py export                # 生成按月 HTML + Markdown")
+    lines.append("  python3 yuque_sync.py status                # 看库里多少条、登录态是否有效")
+    lines.append("")
+    lines.append("退出码：0 成功 / 2 未登录或登录失效 / 3 接口异常（含 429）/ 1 参数错误")
+    return "\n".join(lines)
+
+
+def print_help(topic=None):
+    if topic:
+        topic = topic.strip().lower()
+        sp = SUB_HELP.get(topic)
+        if sp is None:
+            print("没有这个命令：%s" % topic)
+            print("可用命令：%s" % "、".join(k for k in SUB_HELP if k != "help"))
+            return 1
+        sp.print_help()
+        return 0
+    print(render_overview(None))
+    return 0
+
+
+def cmd_help(args):
+    return print_help(getattr(args, "topic", None))
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="yuque_sync.py",
         description="语雀小记命令行同步（Playwright 持久登录态 → sqlite）",
-        epilog="示例：python3 yuque_sync.py fetch（增量） / fetch --full（全量） / fetch --from 2026-11",
+        epilog="不带参数会打印完整说明；也可以用 help <命令> 看某个命令的参数。",
+        add_help=False,
     )
+    p.add_argument("-h", "--help", action="store_true", help="显示帮助")
     sub = p.add_subparsers(dest="command")
 
-    p_login = sub.add_parser("login", help="首次登录（弹出浏览器，登录态存本地）")
-    p_login.add_argument("--wait", type=int, default=600, help="最长等待秒数（默认 600）")
+    p_login = sub.add_parser("login", help="首次登录（弹出浏览器，登录态存本地）",
+                             description="登录语雀：弹出浏览器，登录成功后把登录态存到本地 profile")
+    p_login.add_argument("--wait", type=int, default=600, metavar="秒", help="最长等待秒数（默认 600）")
     p_login.set_defaults(func=cmd_login)
 
-    p_fetch = sub.add_parser("fetch", help="抓取小记写入 sqlite")
+    p_fetch = sub.add_parser("fetch", help="抓取小记写入 sqlite",
+                             description="抓取小记写入 sqlite（默认增量；登录失效会自动弹登录）")
     p_fetch.add_argument("--from", "--start", dest="start", metavar="YYYY-MM",
                          help="起始月份（含边界月，可写 YYYY-MM-DD）")
     p_fetch.add_argument("--to", "--end", dest="end", metavar="YYYY-MM",
                          help="结束月份（含边界月，可写 YYYY-MM-DD）")
-    p_fetch.add_argument("--db", default=str(DEFAULT_DB), help="sqlite 路径（默认 data/yuque_notes.db）")
+    p_fetch.add_argument("--db", default=str(DEFAULT_DB), metavar="路径", help="sqlite 路径（默认 data/yuque_notes.db）")
     p_fetch.add_argument("--interval", type=float, default=1.2,
-                         help="每页间隔秒数，勿低于 1（默认 1.2）")
-    p_fetch.add_argument("--max-pages", type=int, default=None, help="最多抓多少页（每页 %d 条）" % DEFAULT_LIMIT)
-    p_fetch.add_argument("--offset", type=int, default=0, help="起始 offset（断点续跑用）")
+                         metavar="秒", help="每页间隔秒数，勿低于 1（默认 1.2）")
+    p_fetch.add_argument("--max-pages", type=int, default=None, metavar="页", help="最多抓多少页（每页 %d 条）" % DEFAULT_LIMIT)
+    p_fetch.add_argument("--offset", type=int, default=0, metavar="偏移", help="起始 offset（断点续跑用）")
     p_fetch.add_argument("--full", action="store_true",
                          help="全量模式：翻完所有页（默认是增量，遇到无变化即停）")
     p_fetch.add_argument("--show", action="store_true", help="显示浏览器窗口，便于排查")
     p_fetch.add_argument("--no-auto-login", action="store_true",
                          help="登录失效时只提示，不自动弹出登录窗口")
     p_fetch.add_argument("--login-wait", type=int, default=300,
-                         help="自动登录最长等待秒数（默认 300）")
+                         metavar="秒", help="自动登录最长等待秒数（默认 300）")
     p_fetch.set_defaults(func=cmd_fetch)
 
-    p_export = sub.add_parser("export", help="从 sqlite 生成按月 HTML + Markdown")
+    p_export = sub.add_parser("export", help="从 sqlite 生成按月 HTML + Markdown",
+                              description="从 sqlite 生成按月 HTML + Markdown（默认全量导出）")
     p_export.add_argument("--from", "--start", dest="start", metavar="YYYY-MM", help="起始月份")
     p_export.add_argument("--to", "--end", dest="end", metavar="YYYY-MM", help="结束月份")
-    p_export.add_argument("--db", default=str(DEFAULT_DB), help="sqlite 路径")
-    p_export.add_argument("--out", default=str(DEFAULT_OUT), help="输出目录")
+    p_export.add_argument("--db", default=str(DEFAULT_DB), metavar="路径", help="sqlite 路径")
+    p_export.add_argument("--out", default=str(DEFAULT_OUT), metavar="目录", help="输出目录（默认 exports/）")
     p_export.set_defaults(func=cmd_export)
 
-    p_status = sub.add_parser("status", help="查看数据库与登录态")
-    p_status.add_argument("--db", default=str(DEFAULT_DB), help="sqlite 路径")
+    p_status = sub.add_parser("status", help="查看数据库与登录态",
+                              description="查看本地库条数、最近月份、登录态路径")
+    p_status.add_argument("--db", default=str(DEFAULT_DB), metavar="路径", help="sqlite 路径")
     p_status.set_defaults(func=cmd_status)
+
+    p_help = sub.add_parser("help", help="查看帮助（help fetch 看某命令参数）",
+                            description="查看帮助：不带参数看总览，带命令名看该命令的全部参数")
+    p_help.add_argument("topic", nargs="?", metavar="命令", help="命令名，如 fetch")
+    p_help.set_defaults(func=cmd_help)
+
+    SUB_HELP.clear()
+    for name in ("login", "fetch", "export", "status", "help"):
+        SUB_HELP[name] = sub.choices[name]
     return p
 
 
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if getattr(args, "help", False):
+        return print_help(None)
     if not getattr(args, "command", None):
-        parser.print_help()
-        return 0
+        # 不带任何参数：打印完整说明，和 `help` 一致
+        return print_help(None)
     return args.func(args) or 0
 
 
