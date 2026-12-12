@@ -16,7 +16,9 @@
 
 ```
 yuque-notes-helper/
-├── yuque_sync.py       # 命令行同步入口：login / fetch / export / status（Playwright 登录态）
+├── yuque_sync.py       # 命令行同步入口：login / fetch / upload / export / status
+├── yuque_api.py        # 语雀 OpenAPI 客户端（上传用：文档读改写 + 目录）
+├── upload_notes.py     # Markdown 增量上传（哈希比对 + 目录归类）
 ├── yuque_notes.py      # 命令行入口：export / stats / fetch / fetch-js
 ├── fetch_notes.py      # 抓取逻辑：浏览器会话中分页抓取 → sqlite
 ├── yuque_common.py     # 共享基础：路径常量、接口参数、月份/时间工具、建表与写库
@@ -34,7 +36,7 @@ yuque-notes-helper/
 └── README.md
 ```
 
-三个 Python 文件的分工是单向依赖，没有重复实现：
+六个 Python 文件的分工是单向依赖，没有重复实现：
 
 
 
@@ -238,7 +240,66 @@ python3 yuque_notes.py fetch-js --order created_at --limit 20   # 按创建时�
 python3 -c "import yuque_common as y; y.append_sync_log(mode='手动', scanned=0, added=0, total=8584, latest='2026-12-06 12:21', note='备注')"
 ```
 
-## 二、生成按月 HTML
+## 二、上传到语雀知识库（可选）
+
+把 `exports/yyyy/小记｜yyyy年MM月.md` 同步进语雀知识库，**按正文哈希做增量**：没变的月份一个请求都不发。
+
+```
+python3 yuque_sync.py upload --dry-run   # 先看差异，不改动语雀
+python3 yuque_sync.py upload             # 真正上传
+```
+
+典型一次输出：
+
+```
+知识库：小记 · 小记整理（ahlon/vle8dq），待处理 72 个月
+  小记｜2026年12月  已更新（10504 字符）
+
+完成：共 72 个月，新建 0，更新 1，跳过 71（未变化），失败 0
+知识库：https://www.yuque.com/ahlon/vle8dq
+```
+
+**增量是怎么判断的**
+
+本地库里有张 `uploads` 表，记着「知识库 + 标题 → doc_id + 正文 sha256」。每篇先算哈希：
+
+- 哈希一致、且语雀上这篇还在 → 跳过（`跳过 71` 就是这么来的）
+- 哈希变了 → `PUT` 覆盖正文
+- 语雀上找不到这个标题 → `POST` 新建，并自动归到对应年份目录
+
+想强制全量重传就加 `--force`。
+
+**目录怎么处理**
+
+接口 `PUT /repos/{book_id}/toc` 支持 `appendNode`。上传时先读目录：没有本年「yyyy年」分组就建一个，再把新月份尾插进去；已经在目录里的不动，所以不会出现重复节点。
+
+**token 从哪来**
+
+按顺序找，第一个命中就用：
+
+1. 环境变量 `YUQUE_TOKEN`
+2. `~/.yuque-notes-helper/token`（一行纯文本）
+3. `~/.agents/skills/yuque/.env` 里的 `TOKEN` / `YUQUE_TOKEN`（既有配置，直接复用）
+
+**参数**
+
+| 参数 | 默认 | 说明 |
+| --- | --- | --- |
+| `--repo` | `ahlon/vle8dq` | 目标知识库，`用户/知识库` 形式 |
+| `--out` | `exports/` | 从哪读 Markdown |
+| `--from` / `--to` | 不限 | 只传某几个月，格式 `YYYY-MM` |
+| `--dry-run` | 关 | 只对比，不发写请求 |
+| `--force` | 关 | 忽略哈希，全部重传 |
+| `--no-toc` | 关 | 只同步正文，不动目录 |
+| `--interval` | 1.2 | 请求间隔秒数，**不要低于 1** |
+
+**注意**
+
+- 上传前先 `export`，否则传上去的是旧的导出文件
+- 语雀对 token 调用有频率限制，偶发 429 会自动退避重试 3 次，仍失败就跳过这一篇、下次补
+- 正文里只有本地意义的「> 返回索引：../00-索引.md」会在上传时自动去掉，语雀上不会出现死链
+
+## 三、生成按月 HTML
 
 
 
@@ -307,7 +368,7 @@ python3 yuque_notes.py export --from 2026-01-15 --to 2026-03-31  # 精确日期�
 
   * 结束 `00-索引｜截至2021年12月.html`
 
-## 三、查看统计
+## 四、查看统计
 
 
 
@@ -329,6 +390,8 @@ python3 yuque_notes.py stats
 | `python3 yuque_sync.py fetch --from 2026-11`                | 只同步 2026-11 至今    |
 | `python3 yuque_sync.py fetch --from 2026-09 --to 2026-10`   | 同步指定区间           |
 | `python3 yuque_sync.py export`                              | 同步后导出 HTML + Markdown |
+| `python3 yuque_sync.py upload --dry-run`                    | 看哪些月份需要上传     |
+| `python3 yuque_sync.py upload`                              | 增量上传到语雀知识库    |
 | `python3 yuque_sync.py status`                              | 看库内条数与登录态        |
 | `python3 yuque_sync.py`                                     | 不带参数：完整帮助        |
 | `python3 yuque_sync.py help fetch`                          | 看某个命令的全部参数       |
@@ -403,6 +466,8 @@ python3 -m playwright install chromium
 用浏览器打开 `exports/00-索引.html`，点进月份文件全选复制，粘贴到语雀文档 / Notion 即可。图片是外部链接，粘贴后通常保留。
 
 ## 更新记录
+
+* **2026-12-12** 新增 `upload` 子命令：把 `exports/yyyy/*.md` 增量上传到知识库。按正文 sha256 判断变更，未变的月份不发请求；新建月份自动在目录里建「yyyy年」分组并尾插。实测 72 个月首轮全部更新、0 失败，第二次运行 72 篇全部跳过；正文里本地专用的「返回索引」行上传时剥离。
 
 * **2026-12-12** 导出产物按年份分目录：月份文件从 `exports/` 平铺改为 `exports/yyyy/小记｜yyyy年MM月.html`，年份目录自动创建；索引里的链接、月份页的返回索引、跨年翻月链接全部改成相对路径（跨年走 `../yyyy/`），Markdown 月页加了「返回索引」行。已把现有 144 个文件归入 2020–2026 各年目录，内容与库内 8657 条完全一致。
 

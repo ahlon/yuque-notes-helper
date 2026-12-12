@@ -273,6 +273,56 @@ def cmd_export(args):
     return yuque_notes.main(argv)
 
 
+def cmd_upload(args):
+    """上传导出的 Markdown 到语雀知识库（增量）"""
+    import upload_notes
+    import yuque_api
+
+    start = normalize_month(args.start)
+    end = normalize_month(args.end)
+    if start and end and start > end:
+        print("起始月份不能晚于结束月份：%s > %s" % (start, end))
+        return 1
+
+    if not yuque_api.load_token():
+        print("没有找到语雀 token。任选一种方式提供：")
+        print("  1. 环境变量 YUQUE_TOKEN=xxx")
+        print("  2. 写入 ~/.yuque-notes-helper/token（一行纯文本）")
+        return 2
+
+    try:
+        stats = upload_notes.upload_all(
+            args.repo, args.out, args.db, start=start, end=end,
+            dry_run=args.dry_run, force=args.force, interval=args.interval,
+            place_toc=not args.no_toc,
+        )
+    except yuque_api.YuqueError as exc:
+        print("上传中断：%s" % exc)
+        if exc.status == 401:
+            print("提示：token 无效或已过期，换成新的 X-Auth-Token 再试。")
+        elif exc.status == 429:
+            print("提示：被限流了，等几分钟重跑，已上传的部分不会重复处理。")
+        return 3
+
+    print()
+    head = "预演结果" if args.dry_run else "完成"
+    print("%s：共 %d 个月，新建 %d，更新 %d，跳过 %d（未变化），失败 %d"
+          % (head, stats["total"], stats["created"], stats["updated"],
+             stats["skipped"], stats["failed"]))
+    if stats["placed"]:
+        print("已归入年份目录：%d 篇" % stats["placed"])
+    if stats["unplaced"]:
+        print("以下月份没能自动归入目录，可在语雀里手动拖一下：%s"
+              % "、".join(stats["unplaced"]))
+    for err in stats["errors"][:5]:
+        print("  失败明细：%s" % err)
+    if args.dry_run:
+        print("（这是预演，语雀那边没有发生任何改动）")
+    else:
+        print("知识库：https://www.yuque.com/%s" % args.repo)
+    return 0 if stats["failed"] == 0 else 3
+
+
 def cmd_status(args):
     db = Path(args.db)
     if not db.exists():
@@ -346,6 +396,7 @@ def render_overview(parser):
     lines.append("  python3 yuque_sync.py fetch --full          # 全量兜底（翻完所有页）")
     lines.append("  python3 yuque_sync.py fetch --from 2026-11  # 只抓某段时间")
     lines.append("  python3 yuque_sync.py export                # 生成按月 HTML + Markdown")
+    lines.append("  python3 yuque_sync.py upload                # 增量上传 Markdown 到语雀知识库")
     lines.append("  python3 yuque_sync.py status                # 看库里多少条、登录态是否有效")
     lines.append("")
     lines.append("退出码：0 成功 / 2 未登录或登录失效 / 3 接口异常（含 429）/ 1 参数错误")
@@ -405,6 +456,23 @@ def build_parser():
                          metavar="秒", help="自动登录最长等待秒数（默认 300）")
     p_fetch.set_defaults(func=cmd_fetch)
 
+    p_upload = sub.add_parser("upload", help="把导出的 Markdown 增量上传到语雀知识库",
+                               description="把 exports/ 里的按月 Markdown 增量上传到语雀知识库（按正文哈希判断是否需要重传）")
+    p_upload.add_argument("--repo", default="ahlon/vle8dq", metavar="用户/知识库",
+                          help="目标知识库（默认 ahlon/vle8dq 小记 · 小记整理）")
+    p_upload.add_argument("--out", default=str(DEFAULT_OUT), metavar="目录",
+                          help="导出目录（默认 exports/）")
+    p_upload.add_argument("--db", default=str(DEFAULT_DB), metavar="路径",
+                          help="记录增量状态的 sqlite（默认 data/yuque_notes.db）")
+    p_upload.add_argument("--from", "--start", dest="start", metavar="YYYY-MM", help="起始月份（含）")
+    p_upload.add_argument("--to", "--end", dest="end", metavar="YYYY-MM", help="结束月份（含）")
+    p_upload.add_argument("--dry-run", action="store_true", help="只对比差异，不改动语雀")
+    p_upload.add_argument("--force", action="store_true", help="忽略哈希，全部重传")
+    p_upload.add_argument("--no-toc", action="store_true", help="不处理目录归类（只同步正文）")
+    p_upload.add_argument("--interval", type=float, default=1.2, metavar="秒",
+                          help="请求间隔秒数，勿低于 1（默认 1.2）")
+    p_upload.set_defaults(func=cmd_upload)
+
     p_export = sub.add_parser("export", help="从 sqlite 生成按月 HTML + Markdown",
                               description="从 sqlite 生成按月 HTML + Markdown（默认全量导出）")
     p_export.add_argument("--from", "--start", dest="start", metavar="YYYY-MM", help="起始月份")
@@ -424,7 +492,7 @@ def build_parser():
     p_help.set_defaults(func=cmd_help)
 
     SUB_HELP.clear()
-    for name in ("login", "fetch", "export", "status", "help"):
+    for name in ("login", "fetch", "upload", "export", "status", "help"):
         SUB_HELP[name] = sub.choices[name]
     return p
 
