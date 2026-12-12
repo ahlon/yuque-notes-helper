@@ -755,6 +755,17 @@ def html_to_markdown(content):
 
     text = re.sub(r"<pre\b([^>]*)>(.*?)</pre>", save_pre, text, flags=re.S | re.I)
 
+    # 1.5 链接卡片：只保留标题链接，丢掉重复展示的 URL 块
+    def conv_linkcard(m):
+        a = re.search(r'<a\b[^>]*href="([^"]+)"[^>]*>(.*?)</a>', m.group(0), flags=re.S | re.I)
+        if not a:
+            return ""
+        url, label = a.group(1), _inline_md(a.group(2)).strip() or a.group(1)
+        return "\n\n[%s](%s)\n\n" % (label, url)
+
+    text = re.sub(r'<div class="link-card">.*?</div>\s*</div>', conv_linkcard,
+                  text, flags=re.S | re.I)
+
     # 2. 表格 → Markdown 表格
     def conv_table(m):
         rows = re.findall(r"<tr\b[^>]*>(.*?)</tr>", m.group(0), flags=re.S | re.I)
@@ -823,18 +834,62 @@ def html_to_markdown(content):
     return text.strip()
 
 
+def _demote_headings(markdown_text, levels=2):
+    """
+    把正文里的 ATX 标题整体降级（# → ###），避免和「月份 H1 / 日期 H2 / 时间 H3」
+    的结构打架；代码块里的 # 不动（可能是注释或 shell 提示符）。
+    """
+    out, in_fence = [], False
+    for line in markdown_text.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            in_fence = not in_fence
+            out.append(line)
+            continue
+        if not in_fence:
+            m = re.match(r"^(#{1,6})\s+(.*)$", line)
+            if m:
+                level = min(6, len(m.group(1)) + levels)
+                out.append("%s %s" % ("#" * level, m.group(2)))
+                continue
+        out.append(line)
+    return "\n".join(out)
+
+
 def build_month_markdown(year, month, notes, exported_at, index_name=None):
-    """生成单个月份的 Markdown 文档"""
+    """
+    生成单个月份的 Markdown：H1 月份 → H2 日期 → H3 时间 → 正文。
+    这样在语雀、Obsidian 里都能用大纲跳转，不再是一条条加粗时间戳堆下来。
+    """
+    first_day = notes[0]["created_at"].date() if notes else None
+    last_day = notes[-1]["created_at"].date() if notes else None
+    if first_day and first_day == last_day:
+        span = first_day.strftime("%Y-%m-%d")
+    else:
+        span = "%s 至 %s" % (first_day.strftime("%Y-%m-%d"), last_day.strftime("%Y-%m-%d"))
+
     blocks = [
         "# 小记｜%s年%s月" % (year, month),
-        "> 共 %d 条 · 按创建时间排序 · 导出于 %s" % (len(notes), exported_at),
+        "> 共 %d 条 · %s · 导出于 %s" % (len(notes), span, exported_at),
     ]
     if index_name:
         blocks.append("> 返回索引：%s" % index_name.replace(".html", ".md"))
+
+    current_day = None
     for n in notes:
-        head = "**🕒 %s**" % n["created_at"].strftime("%Y-%m-%d %H:%M")
-        if n["updated_at"] and n["updated_at"] != n["created_at"]:
-            head += " · ✎ 更新于 %s" % n["updated_at"].strftime("%Y-%m-%d %H:%M")
+        day = n["created_at"].date()
+        if day != current_day:
+            blocks.append("## %s" % day.strftime("%Y-%m-%d"))
+            current_day = day
+
+        created = n["created_at"]
+        updated = n["updated_at"]
+        head = "### %s" % created.strftime("%H:%M")
+        if updated and updated != created:
+            if updated.date() == created.date():
+                head += " · 改 %s" % updated.strftime("%H:%M")
+            else:
+                head += "\n\n> ✎ 更新于 %s" % updated.strftime("%Y-%m-%d %H:%M")
         blocks.append(head)
 
         tag_names = extract_tag_names(n["tags"])
@@ -842,8 +897,9 @@ def build_month_markdown(year, month, notes, exported_at, index_name=None):
             blocks.append("标签：" + " ".join("`#%s`" % t for t in tag_names))
 
         body = html_to_markdown(convert_lake_to_html(n["content"]))
-        blocks.append(body if body else "*（无文字内容）*")
-        blocks.append("---")
+        body = _demote_headings(body, 2) if body else ""
+        blocks.append(body if body.strip() else "*（无文字内容）*")
+
     return "\n\n".join(blocks) + "\n"
 
 
