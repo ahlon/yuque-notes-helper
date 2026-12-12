@@ -23,7 +23,7 @@
     # 只抓 2025 年 3 月
     fetch_notes.fetch_all(bu, start="2025-03", end="2025-03")
 
-    # 之后生成 HTML：
+    # 之后生成 HTML
     #   python3 yuque_notes.py export --from 2026-01 --to 2026-06
 
 抓取策略：
@@ -31,10 +31,11 @@
   - 边抓边写库（INSERT OR REPLACE，幂等，可随时中断续跑）
   - 失败自动重试 2 次，重试间隔 3 秒
   - 指定时间段时：
-      * 先探测服务端是否支持 order=created_at（按创建时间降序）
-      * 支持 → 按创建时间排序，翻到早于起始月的整页即提前停止
-      * 不支持 → 回退默认排序（按更新时间），全量扫描 + 本地按创建时间过滤
-      * 两种路径入库结果一致（只写区间内的小记）
+      * 语雀只接受 order=content_updated_at（传 created_at 返回 422），
+        所以统一按更新时间倒序扫描
+      * 整页 updated_at 都早于起始月即提前停止（created_at <= updated_at，
+        后面的页不可能再命中）
+      * 入库前再按 created_at 本地过滤，保证只写区间内的小记
 
 数据表结构与路径常量见 yuque_common.py。
 """
@@ -43,9 +44,9 @@ import time
 from pathlib import Path
 
 from yuque_common import (
-    API_BASE, CREATED_ORDER, DEFAULT_DB, DEFAULT_LIMIT, DEFAULT_ORDER,
-    REQUEST_INTERVAL, build_page_js, init_db, month_label, month_range_utc,
-    normalize_month, parse_ts, save_notes,
+    API_BASE, DEFAULT_DB, DEFAULT_LIMIT, DEFAULT_ORDER,
+    REQUEST_INTERVAL, append_sync_log, build_page_js, db_snapshot, init_db,
+    month_label, describe_period, month_range_utc, normalize_month, parse_ts, save_notes,
 )
 
 MAX_RETRY = 2            # 单页失败重试次数
@@ -65,43 +66,23 @@ def fetch_one_page(bu, offset, limit=DEFAULT_LIMIT, api=API_BASE,
     return data.get("has_more", False), data.get("notes", [])
 
 
-def detect_created_order(bu, limit=DEFAULT_LIMIT, interval=REQUEST_INTERVAL):
+def can_stop_early(notes, lo):
     """
-    探测服务端是否真的按 created_at 降序返回。
+    按更新时间倒序扫描时，判断是否可以安全停止。
 
-    抽样两页（最多 40 条），要求：
-      - 每页内 created_at 非递增
-      - 跨页衔接（第一页末条 >= 第二页首条）
+    依据：created_at <= updated_at 恒成立。若整页的 updated_at 都早于起始月，
+    则后面所有页（按 updated_at 降序）的 created_at 也一定早于起始月，
+    不可能再命中区间，可以停。
 
-    返回 True 表示可以安全地按创建时间提前停止；否则 False。
-    任何异常/不确定都返回 False（回退全量扫描，保证不漏数据）。
+    语雀只接受 order=content_updated_at（传 created_at 会 422），
+    所以按创建时间排序提前停止不可用，这里是唯一安全且有效的提前停止条件。
     """
-    try:
-        has_more1, page1 = fetch_one_page(bu, 0, limit=limit, order=CREATED_ORDER)
-        if len(page1) < 2:
-            return False
-        times1 = [t for t in (parse_ts(n.get("created_at")) for n in page1) if t]
-        if len(times1) < 2:
-            return False
-        if any(times1[i] < times1[i + 1] for i in range(len(times1) - 1)):
-            return False
-
-        if not has_more1:
-            # 只有一页数据：排序无关紧要，不做提前停止
-            return False
-
-        time.sleep(interval)
-        _, page2 = fetch_one_page(bu, limit, limit=limit, order=CREATED_ORDER)
-        times2 = [t for t in (parse_ts(n.get("created_at")) for n in page2) if t]
-        if not times2:
-            return False
-        if any(times2[i] < times2[i + 1] for i in range(len(times2) - 1)):
-            return False
-        if times1[-1] < times2[0]:
-            return False
-        return True
-    except Exception:
+    if lo is None or not notes:
         return False
+    times = [t for t in (parse_ts(n.get("updated_at")) for n in notes) if t]
+    if not times:
+        return False
+    return all(t < lo for t in times)
 
 
 def _in_range(note, lo, hi):
@@ -120,7 +101,7 @@ def _in_range(note, lo, hi):
 
 def fetch_all(bu, db_path=None, start_offset=0, max_pages=None,
               interval=REQUEST_INTERVAL, verbose=True, auto_save=True,
-              start=None, end=None, fast=None):
+              start=None, end=None, fast=None, incremental=False):
     """
     循环抓取小记并写入 sqlite；可选只抓指定时间段。
 
@@ -134,10 +115,13 @@ def fetch_all(bu, db_path=None, start_offset=0, max_pages=None,
       auto_save    是否边抓边写库（默认 True）
       start        起始月份（含），YYYY-MM 或 YYYY-MM-DD；None 表示不限
       end          结束月份（含），YYYY-MM 或 YYYY-MM-DD；None 表示不限
-      fast         是否尝试按创建时间排序 + 提前停止：
-                     None（默认）= 自动探测服务端是否支持
-                     True          = 直接尝试（探测失败仍会自动回退）
-                     False         = 不探测，始终全量扫描
+      incremental  增量模式（默认 False=全量）：
+                     True  = 从最新开始翻，遇到「整页都没有新增或更新」就停，
+                             日常同步用这个，通常几秒到几十秒
+                     False = 翻完所有页，可补回历史漏抓的数据
+                     指定 start/end 时以时间段为准，incremental 不生效
+      fast         已废弃，保留仅为兼容旧调用：语雀只接受 order=content_updated_at，
+                     传 created_at 会 422，因此提前停止改由 updated_at 判断
 
     返回：dict{
       total / matched / scanned / pages / db_path /
@@ -146,7 +130,7 @@ def fetch_all(bu, db_path=None, start_offset=0, max_pages=None,
       total   入库条数（= matched）
       matched 落在时间段内的条数
       scanned 实际扫描到的条数
-      mode    'all' | 'created_at_sorted' | 'full_scan_filtered'
+      mode    'incremental' | 'all' | 'range_updated_sorted' | 'full_scan_filtered'
     """
     db_path = Path(db_path) if db_path else DEFAULT_DB
 
@@ -160,17 +144,25 @@ def fetch_all(bu, db_path=None, start_offset=0, max_pages=None,
     ranged = bool(start_m or end_m)
 
     conn = init_db(db_path)
+    before_ids = {r[0] for r in conn.execute("SELECT id FROM notes")}
+    seen_ids = set()
 
-    # 选择排序策略
-    use_created_order = False
-    if ranged and fast is not False:
-        use_created_order = True if fast is True else detect_created_order(
-            bu, interval=interval)
+    # 增量模式：记下库里每条小记的更新时间，用来判断「这一页有没有新东西」
+    incremental = bool(incremental) and not ranged
+    known_updated = {}
+    if incremental:
+        known_updated = {i: (u or "") for i, u in
+                         conn.execute("SELECT id, updated_at FROM notes")}
         if verbose:
-            print("时间段抓取模式: %s"
-                  % ("按创建时间排序 + 提前停止" if use_created_order
-                     else "全量扫描 + 本地按创建时间过滤"))
-    order = CREATED_ORDER if use_created_order else DEFAULT_ORDER
+            print("同步模式: 增量（遇到整页无新增/无修改就停）")
+    elif verbose and not ranged:
+        print("同步模式: 全量（翻完所有页，可补回历史漏抓）")
+
+    # 排序策略：语雀只接受 content_updated_at（传 created_at 会 422），
+    # 所以统一按更新时间倒序扫描，靠 can_stop_early() 安全提前停止。
+    order = DEFAULT_ORDER
+    if ranged and verbose:
+        print("时间段抓取模式: 按更新时间倒序 + 整页早于起始月即停止")
     if ranged and verbose:
         scope = []
         if start_m:
@@ -187,6 +179,7 @@ def fetch_all(bu, db_path=None, start_offset=0, max_pages=None,
     guard = 0
     max_pages = max_pages if max_pages is not None else float("inf")
     stopped_early = False
+    last_upd = None          # 上一页最后一条的 updated_at，用于判断跨页是否仍倒序
 
     try:
         while has_more and pages < max_pages and guard < 10000:
@@ -205,50 +198,98 @@ def fetch_all(bu, db_path=None, start_offset=0, max_pages=None,
             if last_err is not None:
                 raise last_err
 
-            page_times = [t for t in (parse_ts(n.get("created_at")) for n in notes) if t]
+            # 整页 updated_at 都早于起始月 → 后面不可能再命中，停。
+            # 停之前再确认排序确实在倒序（含跨页衔接），防止置顶等异常导致误停。
+            page_upd = [t for t in (parse_ts(n.get("updated_at")) for n in notes) if t]
+            in_order = all(page_upd[i] >= page_upd[i + 1]
+                           for i in range(len(page_upd) - 1))
+            if in_order and last_upd is not None and page_upd:
+                in_order = last_upd >= page_upd[0]
+            if page_upd:
+                last_upd = page_upd[-1]
 
-            # 按创建时间降序时，整页都早于起始月即可停止
-            if use_created_order and lo is not None and page_times:
-                if all(t < lo for t in page_times):
+            if can_stop_early(notes, lo):
+                if in_order:
                     stopped_early = True
                     if verbose:
-                        print("  已在 offset %d 提前停止（本页全部早于 %s）"
+                        print("  已在 offset %d 提前停止（本页更新时间全部早于 %s）"
                               % (offset, month_label(start_m)))
                     break
+                if verbose:
+                    print("  本页已早于 %s 但排序不连续，继续扫描以免漏抓"
+                          % month_label(start_m))
 
             kept = notes if not ranged else [
                 n for n in notes if _in_range(n, lo, hi)
             ]
 
+            # 统计本页真正有变化的条数（新 id，或更新时间变新）
+            changed = sum(
+                1 for n in kept
+                if n.get("id") not in known_updated
+                or (n.get("updated_at") or "") > known_updated[n.get("id")]
+            )
+
             if auto_save and kept:
                 save_notes(conn, kept)
+            for n in kept:
+                known_updated[n.get("id")] = n.get("updated_at") or ""
+            seen_ids.update(n.get("id") for n in kept)
             scanned += len(notes)
             matched += len(kept)
             pages += 1
-            if verbose:
-                print("  offset %d → %d 条，命中 %d 条 (累计扫描 %d / 命中 %d, has_more=%s)"
-                      % (offset, len(notes), len(kept), scanned, matched, has_more))
+
+            # 增量模式：整页都没变化就没必要再往后翻了（本页已是库内最新状态）
+            if incremental and notes and changed == 0:
+                stopped_early = True
+                if verbose:
+                    print("  已在 offset %d 停止：本页 %d 条均无新增或修改"
+                          % (offset, len(notes)))
+                offset += DEFAULT_LIMIT
+                break
+            if verbose and (pages <= 2 or pages % 10 == 0 or not has_more):
+                print("  offset %-5d 本页 %d 条 / 命中 %d（累计扫描 %d，命中 %d）%s"
+                      % (offset, len(notes), len(kept), scanned, matched,
+                         "" if has_more else "已到末页"))
             offset += DEFAULT_LIMIT
             guard += 1
             time.sleep(interval)
+
+        db_total, db_latest = db_snapshot(conn)
     finally:
         conn.close()
 
     if ranged:
-        mode = "created_at_sorted" if use_created_order else "full_scan_filtered"
+        mode = "range_updated_sorted" if stopped_early else "full_scan_filtered"
+    elif incremental:
+        mode = "incremental"
     else:
         mode = "all"
+
+    added = len(seen_ids - before_ids)
+
+    # 记录同步日志（写入失败不影响抓取结果）
+    append_sync_log(
+        mode=mode, scanned=scanned, added=added,
+        total=db_total, latest=db_latest,
+        note=("范围 %s" % describe_period(start_m, end_m)) if ranged
+        else ("增量同步" if incremental else "全量扫描"),
+    )
 
     return {
         "total": matched if ranged else scanned,
         "matched": matched,
         "scanned": scanned,
+        "added": added,
         "pages": pages,
         "db_path": str(db_path),
+        "db_total": db_total,
+        "db_latest": db_latest,
         "start": start_m,
         "end": end_m,
         "mode": mode,
         "stopped_early": stopped_early,
+        "incremental": incremental,
     }
 
 

@@ -21,6 +21,7 @@ from pathlib import Path
 TOOL_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = TOOL_DIR / "data" / "yuque_notes.db"
 DEFAULT_OUT = TOOL_DIR / "导出"
+DEFAULT_LOG = TOOL_DIR / "同步日志.md"
 
 CST = timezone(timedelta(hours=8))
 
@@ -175,13 +176,91 @@ def _to_row(note):
     return tuple(row)
 
 
+TRUNC_MARK = "note-viewmore"   # 列表接口对长小记的截断标记
+
+
+def looks_truncated(content):
+    """判断正文是否只是列表摘要（被 note-viewmore 标记截断）"""
+    return bool(content) and TRUNC_MARK in content
+
+
 def save_notes(conn, notes):
-    """批量写入小记（INSERT OR REPLACE，按 id 幂等），返回写入条数"""
+    """
+    批量写入小记（按 id 幂等），返回写入条数。
+
+    防降级：列表接口对长小记只给截断摘要，若库内已有未被截断的完整正文，
+    则保留旧正文、只更新时间与标签等元数据，避免完整内容被摘要覆盖掉。
+    """
     if not notes:
         return 0
     rows = [_to_row(n) for n in notes]
-    conn.executemany(
-        "INSERT OR REPLACE INTO notes VALUES (?,?,?,?,?,?,?)", rows
-    )
+    ids = [r[0] for r in rows]
+    placeholders = ",".join("?" * len(ids))
+    old = {i: c for i, c in conn.execute(
+        "SELECT id, content FROM notes WHERE id IN (%s)" % placeholders, ids)}
+
+    replace_rows, metadata_only = [], []
+    for r in rows:
+        prev = old.get(r[0])
+        if looks_truncated(r[6]) and prev and not looks_truncated(prev):
+            metadata_only.append(r)
+        else:
+            replace_rows.append(r)
+
+    if replace_rows:
+        conn.executemany(
+            "INSERT OR REPLACE INTO notes VALUES (?,?,?,?,?,?,?)", replace_rows
+        )
+    if metadata_only:
+        conn.executemany(
+            "UPDATE notes SET created_at=?, updated_at=?, published_at=?, "
+            "tags=?, word_count=? WHERE id=?",
+            [(r[1], r[2], r[3], r[4], r[5], r[0]) for r in metadata_only],
+        )
     conn.commit()
     return len(rows)
+
+
+def db_snapshot(conn):
+    """返回 (总条数, 最新更新时间-北京时间字符串)"""
+    total = conn.execute("SELECT COUNT(*) FROM notes").fetchone()[0]
+    latest = conn.execute("SELECT MAX(updated_at) FROM notes").fetchone()[0]
+    dt = parse_ts(latest)
+    return total, (dt.strftime("%Y-%m-%d %H:%M") if dt else "-")
+
+
+# ---------- 同步日志 ----------
+
+LOG_HEADER = """# 语雀小记同步日志
+
+每次抓取结束后自动追加一行，用于回看抓取时间线。时间为北京时间。
+
+| 同步时间 | 方式 | 扫描 | 新增 | 库内条数 | 最新更新 | 备注 |
+|---|---|---|---|---|---|---|
+"""
+
+
+def append_sync_log(time_text="", mode="-", scanned=0, added=0,
+                    total=None, latest="-", note="", path=None):
+    """
+    追加一条同步记录到 Markdown 日志（同步日志.md）。
+
+    只做追加，不改写历史行；文件不存在时自动写入表头。
+    任何异常都静默返回 False，绝不影响抓取主流程。
+    """
+    path = Path(path) if path else DEFAULT_LOG
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fresh = not path.exists() or path.stat().st_size == 0
+        line = "| %s | %s | %s | %s | %s | %s | %s |\n" % (
+            time_text or now_cst().strftime("%Y-%m-%d %H:%M"),
+            mode, scanned, added,
+            "-" if total is None else total, latest, note or "-",
+        )
+        with path.open("a", encoding="utf-8") as f:
+            if fresh:
+                f.write(LOG_HEADER)
+            f.write(line)
+        return True
+    except Exception:
+        return False
