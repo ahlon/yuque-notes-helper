@@ -1,6 +1,6 @@
 # 个人数据（不进入仓库，含小记内容）
 data/
-导出/
+exports/
 *.db
 *.sqlite
 *.sqlite3

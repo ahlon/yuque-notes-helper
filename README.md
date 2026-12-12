@@ -20,11 +20,11 @@ yuque-notes-helper/
 ├── yuque_notes.py      # 命令行入口：export / stats / fetch / fetch-js
 ├── fetch_notes.py      # 抓取逻辑：浏览器会话中分页抓取 → sqlite
 ├── yuque_common.py     # 共享基础：路径常量、接口参数、月份/时间工具、建表与写库
-├── 同步日志.md         # 抓取时间线：每次 fetch 自动追加一行
+├── SYNC_LOG.md         # 抓取时间线：每次 fetch 自动追加一行
 ├── data/               # 本地数据（.gitignore 已排除）
 │   ├── yuque_notes.db
 │   └── fetched_*.json  # 抓取时的原始响应快照（可选备份）
-├── 导出/               # 按月 HTML（.gitignore 已排除）
+├── exports/            # 按月 HTML + Markdown（.gitignore 已排除）
 │   ├── 00-索引.html
 │   └── 小记｜yyyy年MM月.html
 ├── LICENSE
@@ -55,7 +55,7 @@ fetch_notes.py ──┘
 >
 >  与 
 >
-> `导出/`
+> `exports/`
 >
 >  含个人小记内容，已被 
 >
@@ -204,7 +204,7 @@ python3 yuque_notes.py fetch-js --order created_at --limit 20   # 按创建时�
 
 ### 1.4 同步日志
 
-每次 `fetch_all` 结束都会自动往 `同步日志.md` 追加一行，不用手动记：
+每次 `fetch_all` 结束都会自动往 `SYNC_LOG.md` 追加一行，不用手动记：
 
 | 同步时间 | 方式 | 扫描 | 新增 | 库内条数 | 最新更新 | 备注 |
 |---|---|---|---|---|---|---|
@@ -229,7 +229,7 @@ python3 -c "import yuque_common as y; y.append_sync_log(mode='手动', scanned=0
 python3 yuque_notes.py export
 ```
 
-默认读 `data/yuque_notes.db`，写到 `导出/`：
+默认读 `data/yuque_notes.db`，写到 `exports/`：
 
 
 
@@ -379,13 +379,13 @@ python3 -m playwright install chromium
 
 **只想上传到知识库？**
 
-用浏览器打开 `导出/00-索引.html`，点进月份文件全选复制，粘贴到语雀文档 / Notion 即可。图片是外部链接，粘贴后通常保留。
+用浏览器打开 `exports/00-索引.html`，点进月份文件全选复制，粘贴到语雀文档 / Notion 即可。图片是外部链接，粘贴后通常保留。
 
 ## 更新记录
 
 * **2026-12-12** 登录失效自动补登录：`fetch` 检测到 http_401 时不再只打印"请重新执行 login"，而是自动弹出登录窗口（`do_login` 与 `login` 共用同一套逻辑），登录成功后重开浏览器复探并继续原同步；新增 `--no-auto-login`、`--login-wait`（默认 300 秒）。
 
-* 2026-12-12：重做按月 HTML 的排版。月份页改为按天分组、日期标题吸顶、左侧时间栏，正文按中文阅读节奏重设字号与间距；索引页按年分组并加相对数量条。顺带修掉几个显示问题：链接卡片 / 代码块的 class 被属性清洗误删、表格固定列宽把页面撑开、同日编辑显示成相同时间的「更新于」、正文空段落与空列表项留下的空白。导出流程与文件名不变，Markdown 产物逐字节一致。
+* 2026-12-12：重做按月 HTML 的排版。月份页改为按天分组、日期标题吸顶、左侧时间栏，正文按中文阅读节奏重设字号与间距；索引页按年分组并加相对数量条。顺带修掉几个显示问题：链接卡片 / 代码块的 class 被属性清洗误删、表格固定列宽把页面撑开、同日编辑显示成相同时间的「更新于」、正文空段落与空列表项留下的空白。导出流程与文件名不变，Markdown 产物内容不变（仅导出时间戳更新）。
 
 * 2026-12-12：`fetch` 区分增量与全量。默认增量：整页无新增/无修改即停，日常同步十几秒完成；`--full` 才翻完所有页，用于补历史漏抓。实测同一库增量 1 页、全量按页数走完，两种结果一致。
 
