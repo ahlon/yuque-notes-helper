@@ -456,6 +456,14 @@ def build_parser():
                          metavar="秒", help="自动登录最长等待秒数（默认 300）")
     p_fetch.set_defaults(func=cmd_fetch)
 
+    p_export = sub.add_parser("export", help="从 sqlite 生成按月 HTML + Markdown",
+                              description="从 sqlite 生成按月 HTML + Markdown（默认全量导出）")
+    p_export.add_argument("--from", "--start", dest="start", metavar="YYYY-MM", help="起始月份")
+    p_export.add_argument("--to", "--end", dest="end", metavar="YYYY-MM", help="结束月份")
+    p_export.add_argument("--db", default=str(DEFAULT_DB), metavar="路径", help="sqlite 路径")
+    p_export.add_argument("--out", default=str(DEFAULT_OUT), metavar="目录", help="输出目录（默认 exports/）")
+    p_export.set_defaults(func=cmd_export)
+
     p_upload = sub.add_parser("upload", help="把导出的 Markdown 增量上传到语雀知识库",
                                description="把 exports/ 里的按月 Markdown 增量上传到语雀知识库（按正文哈希判断是否需要重传）")
     p_upload.add_argument("--repo", default="ahlon/vle8dq", metavar="用户/知识库",
@@ -473,13 +481,6 @@ def build_parser():
                           help="请求间隔秒数，勿低于 1（默认 1.2）")
     p_upload.set_defaults(func=cmd_upload)
 
-    p_export = sub.add_parser("export", help="从 sqlite 生成按月 HTML + Markdown",
-                              description="从 sqlite 生成按月 HTML + Markdown（默认全量导出）")
-    p_export.add_argument("--from", "--start", dest="start", metavar="YYYY-MM", help="起始月份")
-    p_export.add_argument("--to", "--end", dest="end", metavar="YYYY-MM", help="结束月份")
-    p_export.add_argument("--db", default=str(DEFAULT_DB), metavar="路径", help="sqlite 路径")
-    p_export.add_argument("--out", default=str(DEFAULT_OUT), metavar="目录", help="输出目录（默认 exports/）")
-    p_export.set_defaults(func=cmd_export)
 
     p_status = sub.add_parser("status", help="查看数据库与登录态",
                               description="查看本地库条数、最近月份、登录态路径")
@@ -492,7 +493,7 @@ def build_parser():
     p_help.set_defaults(func=cmd_help)
 
     SUB_HELP.clear()
-    for name in ("login", "fetch", "upload", "export", "status", "help"):
+    for name in ("login", "fetch", "export", "upload", "status", "help"):
         SUB_HELP[name] = sub.choices[name]
     return p
 

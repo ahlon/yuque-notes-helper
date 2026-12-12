@@ -99,6 +99,7 @@ python3 yuque_sync.py fetch --full                       # 全量：翻完所有
 python3 yuque_sync.py fetch --from 2026-11               # 只抓 2026-11 至今
 python3 yuque_sync.py fetch --from 2026-09 --to 2026-10  # 指定区间，含边界月
 python3 yuque_sync.py export                             # 抓完导出 HTML + Markdown
+python3 yuque_sync.py upload                             # 再把 Markdown 增量传到语雀知识库
 python3 yuque_sync.py status                             # 看库里多少条、最近几个月、登录态
 ```
 
