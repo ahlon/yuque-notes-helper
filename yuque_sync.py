@@ -273,16 +273,44 @@ def cmd_export(args):
     return yuque_notes.main(argv)
 
 
+UPLOAD_MODES = {
+    "incremental": "增量：只传正文有变化的月份（按哈希判断）",
+    "range": "时间段：范围内所有月份全部重传",
+    "full": "全量：所有月份全部重传",
+}
+
+
 def cmd_upload(args):
-    """上传导出的 Markdown 到语雀知识库（增量）"""
+    """上传导出的 Markdown 到语雀知识库（增量 / 时间段 / 全量）"""
     import upload_notes
     import yuque_api
 
-    start = normalize_month(args.start)
-    end = normalize_month(args.end)
+    try:
+        start = normalize_month(args.start)
+        end = normalize_month(args.end)
+    except ValueError as exc:
+        print("参数有误：%s" % exc)
+        return 1
     if start and end and start > end:
         print("起始月份不能晚于结束月份：%s > %s" % (start, end))
         return 1
+
+    mode = args.mode
+    if args.full:
+        mode = "full"
+    if mode == "range" and not (start or end):
+        print("时间段模式要说明范围，例如：")
+        print("  python3 yuque_sync.py upload --mode range --from 2026-11 --to 2026-11")
+        print("只想传某个月，也可以只写一头：--from 2026-11")
+        return 1
+    # 增量模式 + 时间段，等于「只在这个范围里找有变化的」；range/full 一律忽略哈希
+    force = args.force or mode in ("range", "full")
+
+    print("模式：%s" % UPLOAD_MODES[mode])
+    if start or end:
+        print("范围：%s" % describe_period(start, end))
+    elif mode != "full":
+        print("范围：全部月份")
 
     if not yuque_api.load_token():
         print("没有找到语雀 token。任选一种方式提供：")
@@ -293,7 +321,7 @@ def cmd_upload(args):
     try:
         stats = upload_notes.upload_all(
             args.repo, args.out, args.db, start=start, end=end,
-            dry_run=args.dry_run, force=args.force, interval=args.interval,
+            dry_run=args.dry_run, force=force, interval=args.interval,
             place_toc=not args.no_toc,
         )
     except yuque_api.YuqueError as exc:
@@ -397,6 +425,9 @@ def render_overview(parser):
     lines.append("  python3 yuque_sync.py fetch --from 2026-11  # 只抓某段时间")
     lines.append("  python3 yuque_sync.py export                # 生成按月 HTML + Markdown")
     lines.append("  python3 yuque_sync.py upload                # 增量上传 Markdown 到语雀知识库")
+    lines.append("  python3 yuque_sync.py upload --from 2026-11 --to 2026-11   # 只在这个范围里找变化")
+    lines.append("  python3 yuque_sync.py upload --mode range --from 2026-11    # 范围内强制重传")
+    lines.append("  python3 yuque_sync.py upload --full         # 全量重传（忽略哈希）")
     lines.append("  python3 yuque_sync.py status                # 看库里多少条、登录态是否有效")
     lines.append("")
     lines.append("退出码：0 成功 / 2 未登录或登录失效 / 3 接口异常（含 429）/ 1 参数错误")
@@ -464,18 +495,26 @@ def build_parser():
     p_export.add_argument("--out", default=str(DEFAULT_OUT), metavar="目录", help="输出目录（默认 exports/）")
     p_export.set_defaults(func=cmd_export)
 
-    p_upload = sub.add_parser("upload", help="把导出的 Markdown 增量上传到语雀知识库",
-                               description="把 exports/ 里的按月 Markdown 增量上传到语雀知识库（按正文哈希判断是否需要重传）")
+    p_upload = sub.add_parser("upload", help="把导出的 Markdown 上传到语雀知识库（增量/时间段/全量）",
+                               description="把 exports/ 里的按月 Markdown 上传到语雀知识库：默认增量，也可指定时间段或全量")
     p_upload.add_argument("--repo", default="ahlon/vle8dq", metavar="用户/知识库",
                           help="目标知识库（默认 ahlon/vle8dq 小记 · 小记整理）")
     p_upload.add_argument("--out", default=str(DEFAULT_OUT), metavar="目录",
                           help="导出目录（默认 exports/）")
     p_upload.add_argument("--db", default=str(DEFAULT_DB), metavar="路径",
                           help="记录增量状态的 sqlite（默认 data/yuque_notes.db）")
-    p_upload.add_argument("--from", "--start", dest="start", metavar="YYYY-MM", help="起始月份（含）")
-    p_upload.add_argument("--to", "--end", dest="end", metavar="YYYY-MM", help="结束月份（含）")
+    p_upload.add_argument("-m", "--mode", choices=("incremental", "range", "full"),
+                          default="incremental", metavar="模式",
+                          help="incremental 增量（默认）/ range 时间段内全部重传 / full 全部重传")
+    p_upload.add_argument("--from", "--start", dest="start", metavar="YYYY-MM",
+                          help="起始月份（含），可写 YYYY-MM-DD")
+    p_upload.add_argument("--to", "--end", dest="end", metavar="YYYY-MM",
+                          help="结束月份（含），可写 YYYY-MM-DD")
+    p_upload.add_argument("--full", action="store_true",
+                          help="等同 --mode full：忽略哈希，所有月份重传")
+    p_upload.add_argument("--force", action="store_true",
+                          help="忽略哈希：配合 --from/--to 可只重传某几段")
     p_upload.add_argument("--dry-run", action="store_true", help="只对比差异，不改动语雀")
-    p_upload.add_argument("--force", action="store_true", help="忽略哈希，全部重传")
     p_upload.add_argument("--no-toc", action="store_true", help="不处理目录归类（只同步正文）")
     p_upload.add_argument("--interval", type=float, default=1.2, metavar="秒",
                           help="请求间隔秒数，勿低于 1（默认 1.2）")
@@ -506,7 +545,15 @@ def main(argv=None):
     if not getattr(args, "command", None):
         # 不带任何参数：打印完整说明，和 `help` 一致
         return print_help(None)
-    return args.func(args) or 0
+    try:
+        return args.func(args) or 0
+    except BrokenPipeError:
+        # 输出被 `| head` 之类的管道提前关掉，安静退出即可
+        try:
+            sys.stdout.close()
+        except Exception:
+            pass
+        return 0
 
 
 if __name__ == "__main__":

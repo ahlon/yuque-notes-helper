@@ -268,7 +268,31 @@ python3 yuque_sync.py upload             # 真正上传
 - 哈希变了 → `PUT` 覆盖正文
 - 语雀上找不到这个标题 → `POST` 新建，并自动归到对应年份目录
 
-想强制全量重传就加 `--force`。
+**三种模式**
+
+`upload` 用 `-m/--mode` 选口径，默认 `incremental`：
+
+| 模式 | 传哪些 | 判定 | 典型场景 |
+| --- | --- | --- | --- |
+| `incremental`（默认） | 全部月份 | 只传正文哈希变了的 | 日常同步 |
+| `range` | `--from/--to` 划的范围 | **忽略哈希，范围内全部重传** | 只想刷新某几个月 |
+| `full` | 全部月份 | **忽略哈希，全部重传** | 换知识库、改过模板后整体刷新 |
+
+```
+python3 yuque_sync.py upload                                  # 增量，只动有变化的
+python3 yuque_sync.py upload --from 2026-11 --to 2026-11      # 增量 + 只看这一个月
+python3 yuque_sync.py upload --mode range --from 2026-11      # 这一个月强制重传
+python3 yuque_sync.py upload --full                           # 全量重传（= --mode full）
+```
+
+几个约定：
+
+- `--from/--to` 是**月份**粒度（`YYYY-MM`，也接受 `YYYY-MM-DD`，但只会取到月），两头都含
+- 增量模式配 `--from/--to`，是「只在这个范围里找有变化的」，没变照样跳过
+- `range` 模式必须给范围，否则直接报错退出（不会误传全库）
+- `--force` 仍然保留，含义是「忽略哈希」，可单独和 `--from/--to` 组合；`--full` 就是它的全量版
+- `--dry-run` 和三种模式都能一起用，先看要动几篇
+- `mode range` / `mode full` 下如果中途 429 中断，重跑会从头再来一遍（因为不看哈希），建议加 `--interval 2`
 
 **目录怎么处理**
 
@@ -288,9 +312,11 @@ python3 yuque_sync.py upload             # 真正上传
 | --- | --- | --- |
 | `--repo` | `ahlon/vle8dq` | 目标知识库，`用户/知识库` 形式 |
 | `--out` | `exports/` | 从哪读 Markdown |
-| `--from` / `--to` | 不限 | 只传某几个月，格式 `YYYY-MM` |
+| `-m, --mode` | `incremental` | `incremental` / `range` / `full`，见上面三种模式 |
+| `--from` / `--to` | 不限 | 月份范围，格式 `YYYY-MM`，两头都含 |
+| `--full` | 关 | 等同 `--mode full` |
+| `--force` | 关 | 忽略哈希；配合 `--from/--to` 可只强刷某几段 |
 | `--dry-run` | 关 | 只对比，不发写请求 |
-| `--force` | 关 | 忽略哈希，全部重传 |
 | `--no-toc` | 关 | 只同步正文，不动目录 |
 | `--interval` | 1.2 | 请求间隔秒数，**不要低于 1** |
 
@@ -492,6 +518,8 @@ python3 -m playwright install chromium
 用浏览器打开 `exports/00-索引.html`，点进月份文件全选复制，粘贴到语雀文档 / Notion 即可。图片是外部链接，粘贴后通常保留。
 
 ## 更新记录
+
+* **2026-12-15** `upload` 增加 `-m/--mode` 三档：`incremental`（默认，按哈希只传变化月份）、`range`（`--from/--to` 范围内全部重传）、`full`（全部重传，`--full` 是简写）；`range` 缺范围会直接报错，避免误传全库。输出开头会打印当前模式与范围。顺手处理了 `| head` 这类管道关闭时的 `BrokenPipeError` 报错。
 
 * **2026-12-12** 重做 Markdown 内容结构：由「加粗时间戳 + 分割线」改为「H1 月份 → H2 日期 → H3 时间」，大纲可跳转；正文标题自动降两级避让结构层级，代码块不处理；链接卡片去掉重复 URL（18 处）；顶部信息补上日期范围。全量重导 72 个文件，条数仍是 8657，语雀侧已同步 72 篇。
 
